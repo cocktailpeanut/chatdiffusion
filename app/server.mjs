@@ -1,0 +1,309 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { BackendClient } from "./src/backend.mjs";
+import { layoutCaption } from "./src/layout-caption.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// PORT=0 asks the OS for any free port; the bound port is printed.
+const PORT = process.env.PORT !== undefined && process.env.PORT !== ""
+  ? Number(process.env.PORT)
+  : 8123;
+const HOST = "127.0.0.1";
+
+// The app is self-contained: with no configuration it talks to the backend
+// at its default address. BACKEND_URL only overrides it when it is a
+// well-formed http(s) URL — anything else (unset, empty, or a value a broken
+// launcher failed to fill in) falls back to the default with a warning.
+function resolveBackendUrl() {
+  const fallback = "http://127.0.0.1:8189";
+  const raw = (process.env.BACKEND_URL || "").trim();
+  if (!raw) return fallback;
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return url.origin;
+    }
+  } catch {}
+  console.warn(`Ignoring invalid BACKEND_URL ${JSON.stringify(raw)}; using ${fallback}`);
+  return fallback;
+}
+const BACKEND_URL = resolveBackendUrl();
+const BUILD = "49";
+const backend = new BackendClient(BACKEND_URL);
+
+function submit(body, route) {
+  if (["/variations", "/upscale", "/expand"].includes(route)) return backend.submit(route, body);
+  if (route === "/regenerate") {
+    return backend.submit(route, {image_id: body?.image_id, parent: body?.parent, creative_freedom: body?.creative_freedom});
+  }
+  const editing = route === "/edit";
+  const chat = route === "/chat";
+  const message = typeof body?.message === "string" ? body.message.trim() : "";
+  if (!message) throw new Error("Enter a prompt.");
+  const validId = value => typeof value === "string" && /^[a-f0-9]{12}$/.test(value);
+  const source = body.image_id;
+  const parent = body.parent ?? null;
+  const legacy = body.reference_image_id;
+  if (legacy != null && !validId(legacy)) throw new Error("Invalid additional reference image ID.");
+  if (legacy != null && body.reference_image_ids !== undefined) throw new Error("Specify only one reference list.");
+  const references = body.reference_image_ids ?? (legacy && legacy !== source ? [legacy] : []);
+  if (editing && !validId(source)) throw new Error("Select an image to edit.");
+  if (chat && source != null && (!validId(source) || body.mode !== "edit")) throw new Error("Pin an image only in Edit mode.");
+  if (parent !== null && !validId(parent)) throw new Error("Invalid parent image ID.");
+  if (!Array.isArray(references) || !references.every(validId)) throw new Error("Invalid additional reference image ID.");
+  if (route === "/generate" && (source || parent || references.length || body.selection != null)) throw new Error("Use /api/edit for reference images.");
+  if (body.layout && (editing || source || references.length || body.selection != null ||
+      chat && !["auto", "generate"].includes(body.mode ?? "auto"))) throw new Error("Layouts apply to new images.");
+  const seed = body.seed ?? Math.floor(Math.random() * 2 ** 48);
+  if (!Number.isSafeInteger(seed) || seed < 0) throw new Error("Invalid seed.");
+  return backend.submit(body.layout ? "/generate" : route, {
+    instruction: body.layout ? layoutCaption(message, body.layout) : message,
+    mode: chat ? (body.mode ?? "auto") : undefined,
+    creative_freedom: body.creative_freedom,
+    lora: body.lora, seed, width: body.width, height: body.height,
+    init_image: source ? source + ".png" : undefined,
+    edit_mode: editing ? body.edit_mode : undefined,
+    edit_size: editing || chat ? body.edit_size : undefined,
+    selection: body.selection,
+    reference_images: references.map(id => id + ".png"),
+    meta: { message, parent, edit: editing, ...(body.layout ? {layout: body.layout} : {}) }
+  });
+}
+
+async function generate(body, route, emit) {
+  const started = Date.now();
+  const {job_id, item} = await submit(body, route);
+  const {seed} = item;
+  const engine = route === "/upscale" ? "realesrgan" : "ideogram4.6";
+  emit({ type: "stage", job_id, stage: route === "/chat" ? "conversation" : "render",
+    engine: route === "/chat" ? "qwen3-vl" : engine, editing: !!item.init_image, seed, stages: item.stages });
+  const job = await backend.wait(job_id, {
+    onText: text => emit({type: "text", text}),
+    onPhase: (phase, stages) => {
+      const text = phase === "queued" ? "Queued" : (stages || item.stages).find(stage => stage.id === phase)?.label;
+      if (text) emit({ type: "note", phase, text });
+    },
+    onProgress: progress => emit({ type: "progress", ...progress })
+  });
+  if (job.action === "chat") {
+    emit({type: "done", id: job_id, action: "chat", engine: "qwen3-vl", reply: job.reply,
+      choices: job.choices, offer: job.offer, duration_ms: Date.now() - started});
+    return;
+  }
+  emit({
+    type: "done", id: job_id, action: job.action, engine, image_id: path.posix.basename(job.image_url, ".png"),
+    image_url: `/api/image?path=${encodeURIComponent(job.image_url)}`,
+    seed, width: job.width, height: job.height, edit_method: job.edit_method,
+    creative_freedom: job.creative_freedom ?? undefined, duration_ms: Date.now() - started
+  });
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 1_000_000) reject(new Error("body too large"));
+    });
+    req.on("end", () => resolve(body));
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(body);
+}
+
+const brandAssets = new Map([
+  ["/chatdiffusion.woff2", [path.join(__dirname, "public", "chatdiffusion.woff2"), "font/woff2"]],
+  ["/favicon.ico", [path.join(__dirname, "..", "icon.png"), "image/png"]]
+]);
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+
+  if (req.method === "GET" && brandAssets.has(url.pathname)) {
+    const [file, type] = brandAssets.get(url.pathname);
+    fs.readFile(file, (err, data) => {
+      if (err) return res.writeHead(404).end();
+      res.writeHead(200, {"Content-Type": type, "Cache-Control": "no-cache"});
+      res.end(data);
+    });
+    return;
+  }
+
+  if (req.method === "GET" && ["/layout.js", "/selection.js", "/gallery.js", "/image-actions.js"].includes(url.pathname)) {
+    res.writeHead(200, {"Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store"});
+    fs.createReadStream(path.join(__dirname, "public", url.pathname.slice(1))).pipe(res);
+    return;
+  }
+
+  if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store"
+    });
+    fs.createReadStream(path.join(__dirname, "public", "index.html")).pipe(res);
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    res.setHeader("Cache-Control", "no-store");
+    let backendStatus = "down";
+    let backendEngine = null;
+    let backendFeatures = null;
+    try {
+      const h = await backend.health();
+      backendStatus = h.status === "ok" ? "ok" : "missing_weights";
+      backendEngine = h.engine;
+      backendFeatures = h.features || null;
+    } catch {}
+    sendJson(res, 200, {
+      status: "ok",
+      build: BUILD,
+      model: "Ideogram 4.6 Dev",
+      backend: backendStatus,
+      backend_engine: backendEngine,
+      backend_features: backendFeatures,
+      backend_url: BACKEND_URL
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/upload") {
+    // Start-from-image: raw image bytes in, stored by the backend next to
+    // its renders so it can be used as an img2img init. Binary-safe read
+    // (readBody() is for JSON text).
+    try {
+      const chunks = [];
+      let size = 0;
+      await new Promise((resolve, reject) => {
+        req.on("data", (c) => {
+          size += c.length;
+          if (size > 25_000_000) { reject(new Error("image too large (max 25MB)")); req.destroy(); return; }
+          chunks.push(c);
+        });
+        req.on("end", resolve);
+        req.on("error", reject);
+      });
+      const fwd = await fetch(`${BACKEND_URL}/upload`, { method: "POST", body: Buffer.concat(chunks) });
+      sendJson(res, fwd.status, await fwd.json());
+    } catch (err) {
+      sendJson(res, 500, { error: String(err.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/history") {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const items = (await backend.history()).map((e) => ({
+        ...e,
+        image_url: e.image ? `/api/image?path=${encodeURIComponent(e.image)}` : undefined
+      }));
+      sendJson(res, 200, { items });
+    } catch (err) {
+      sendJson(res, 502, { error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/jobs") {
+    try {
+      const after = url.searchParams.get("after") || "0";
+      const upstream = await fetch(BACKEND_URL + "/jobs?after=" + encodeURIComponent(after));
+      res.setHeader("Cache-Control", "no-store");
+      sendJson(res, upstream.status, await upstream.json());
+    } catch (err) {
+      sendJson(res, 502, { error: String(err.message || err) });
+    }
+    return;
+  }
+
+  // Proxies finished images out of the backend so the browser only ever
+  // talks to this server.
+  if (req.method === "GET" && url.pathname === "/api/image") {
+    try {
+      const imagePath = url.searchParams.get("path") || "";
+      if (!/^\/image\/[A-Za-z0-9._-]+\.png$/.test(imagePath)) {
+        sendJson(res, 400, { error: "invalid image path" });
+        return;
+      }
+      const preview = url.searchParams.get("thumbnail") === "1";
+      const upstream = await backend.fetchImage(imagePath + (preview ? "?thumbnail=1" : ""));
+      res.writeHead(200, {
+        "Content-Type": upstream.headers.get("content-type") || "image/png",
+        "Cache-Control": "max-age=31536000, immutable"
+      });
+      const reader = upstream.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(value);
+      }
+      res.end();
+    } catch (err) {
+      sendJson(res, 502, { error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && ["/api/generate", "/api/edit", "/api/chat", "/api/regenerate", "/api/branch",
+                              "/api/variations", "/api/upscale", "/api/expand"].includes(url.pathname)) {
+    const route = url.pathname.slice(4);
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { error: "invalid JSON body" });
+      return;
+    }
+    if (route === "/branch" || route === "/variations" || req.headers.prefer === "respond-async") {
+      try {
+        if (route === "/branch") sendJson(res, 201, await backend.submit(route, body));
+        else sendJson(res, 202, await submit(body, route));
+      } catch (err) {
+        sendJson(res, 400, { error: String(err.message || err) });
+      }
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache",
+      "X-Accel-Buffering": "no"
+    });
+    const emit = (event) => res.write(JSON.stringify(event) + "\n");
+    try {
+      await generate(body, route, emit);
+    } catch (err) {
+      emit({ type: "error", message: String(err?.message || err) });
+    }
+    res.end();
+    return;
+  }
+
+  sendJson(res, 404, { error: "not found" });
+});
+
+server.listen(PORT, HOST, () => {
+  const announce = () =>
+    console.log(`ChatDiffusion running at http://${HOST}:${server.address().port}`);
+  announce();
+  // The Pinokio launcher matches this line against a small rolling window of
+  // terminal output, which can miss a one-shot print under bursty output.
+  // When ANNOUNCE_REPEAT is set (launcher only), re-print it every few
+  // seconds for a while so the launcher reliably captures the URL.
+  let repeat = Number(process.env.ANNOUNCE_REPEAT) || 0;
+  if (repeat > 0) {
+    const timer = setInterval(() => {
+      announce();
+      if (--repeat <= 0) clearInterval(timer);
+    }, 3000);
+    timer.unref();
+  }
+});

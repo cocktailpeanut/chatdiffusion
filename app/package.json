@@ -1,0 +1,14 @@
+{
+  "name": "chatdiffusion",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chat, create images and edit them locally with Qwen3-VL and Ideogram 4.6 Dev.",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

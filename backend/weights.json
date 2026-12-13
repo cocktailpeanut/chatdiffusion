@@ -1,0 +1,51 @@
+{
+  "nvidia_dit": {
+    "folder": "diffusion_models",
+    "name": "ideogram_4.6_yebisu_rco_w4a8_mix.safetensors",
+    "repo": "StudioYebisu-ship-it/Ideogram-4.6-dev-FineQuant-ComfyUI",
+    "remote": "diffusion_models/ideogram_4.6_yebisu_rco_w4a8_mix.safetensors",
+    "revision": "c4c92eb8a0d523a4e0aaa075ce763b958d7e0a6a"
+  },
+  "nvidia_encoder": {
+    "folder": "text_encoders",
+    "name": "qwen3vl_8b_ideogram46_yebisu_w4a8_mix.safetensors",
+    "repo": "StudioYebisu-ship-it/Ideogram-4.6-dev-FineQuant-ComfyUI",
+    "remote": "text_encoders/qwen3vl_8b_ideogram46_yebisu_w4a8_mix.safetensors",
+    "revision": "c4c92eb8a0d523a4e0aaa075ce763b958d7e0a6a"
+  },
+  "bf16_dit": {
+    "folder": "diffusion_models",
+    "name": "ideogram_4.6_bf16.safetensors",
+    "repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+    "remote": "diffusion_models/ideogram_4.6_bf16.safetensors",
+    "revision": "d93b2476272e07ca999f8931ed950b7d8691c2ac",
+    "gated": true
+  },
+  "bf16_encoder": {
+    "folder": "text_encoders",
+    "name": "qwen3vl_8b_bf16.safetensors",
+    "repo": "Comfy-Org/Qwen3-VL",
+    "remote": "text_encoders/qwen3vl_8b_bf16.safetensors",
+    "revision": "6676014092425d9eb192d4f2974b5f04d5d6ca02"
+  },
+  "vae": {
+    "folder": "vae",
+    "name": "flux2-vae.safetensors",
+    "repo": "visualbruno/Ideogram-4.6-dev-Comfy",
+    "remote": "flux2-vae.safetensors",
+    "revision": "9428166050331d71e8376674049d9125776e9333"
+  },
+  "upscale": {
+    "folder": "upscale_models",
+    "name": "realesr-general-x4v3.pth",
+    "uri": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
+    "sha256": "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292"
+  },
+  "magic_prompt": {
+    "folder": "loras",
+    "name": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+    "repo": "visualbruno/Ideogram-4.6-dev-Comfy",
+    "remote": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+    "revision": "9428166050331d71e8376674049d9125776e9333"
+  }
+}
