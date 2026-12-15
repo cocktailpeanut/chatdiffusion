@@ -1,5 +1,6 @@
 import http from "node:http";
 import fs from "node:fs";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BackendClient } from "./src/backend.mjs";
@@ -30,19 +31,24 @@ function resolveBackendUrl() {
   return fallback;
 }
 const BACKEND_URL = resolveBackendUrl();
-const BUILD = "49";
+const BUILD = "52";
 const backend = new BackendClient(BACKEND_URL);
 
 function submit(body, route) {
   if (["/variations", "/upscale", "/expand"].includes(route)) return backend.submit(route, body);
   if (route === "/regenerate") {
-    return backend.submit(route, {image_id: body?.image_id, parent: body?.parent, creative_freedom: body?.creative_freedom});
+    return backend.submit(route, {image_id: body?.image_id, parent: body?.parent, creative_freedom: body?.creative_freedom,
+      effort: body?.effort, renderer: body?.renderer});
   }
   const editing = route === "/edit";
   const chat = route === "/chat";
   const message = typeof body?.message === "string" ? body.message.trim() : "";
   if (!message) throw new Error("Enter a prompt.");
   const validId = value => typeof value === "string" && /^[a-f0-9]{12}$/.test(value);
+  if (body.accept_offer !== undefined && (!chat || typeof body.accept_offer !== "boolean" || body.layout))
+    throw new Error("Only chat can accept a proposal.");
+  if (body.choice_id !== undefined && (!chat || !validId(body.choice_id) || body.layout || body.accept_offer))
+    throw new Error("Choose one image from the original reply.");
   const source = body.image_id;
   const parent = body.parent ?? null;
   const legacy = body.reference_image_id;
@@ -61,7 +67,10 @@ function submit(body, route) {
   return backend.submit(body.layout ? "/generate" : route, {
     instruction: body.layout ? layoutCaption(message, body.layout) : message,
     mode: chat ? (body.mode ?? "auto") : undefined,
+    accept_offer: chat ? body.accept_offer : undefined,
+    choice_id: chat ? body.choice_id : undefined,
     creative_freedom: body.creative_freedom,
+    effort: body.effort, renderer: body.renderer,
     lora: body.lora, seed, width: body.width, height: body.height,
     init_image: source ? source + ".png" : undefined,
     edit_mode: editing ? body.edit_mode : undefined,
@@ -88,29 +97,38 @@ async function generate(body, route, emit) {
     onProgress: progress => emit({ type: "progress", ...progress })
   });
   if (job.action === "chat") {
-    emit({type: "done", id: job_id, action: "chat", engine: "qwen3-vl", reply: job.reply,
-      choices: job.choices, offer: job.offer, duration_ms: Date.now() - started});
+    emit({type: "done", id: job_id, action: "chat", engine: job.engine || "qwen3-vl", reply: job.reply,
+      effort: job.effort,
+      canvas: job.canvas, decision: job.decision,
+      choices: job.choices, offer: job.offer, suggested_actions: job.suggested_actions,
+      duration_ms: Date.now() - started});
     return;
   }
   emit({
-    type: "done", id: job_id, action: job.action, engine, image_id: path.posix.basename(job.image_url, ".png"),
+    type: "done", id: job_id, action: job.action, engine, canvas: job.canvas, decision: job.decision,
+    effort: job.effort, steps: job.steps, renderer: job.renderer,
+    image_id: path.posix.basename(job.image_url, ".png"),
     image_url: `/api/image?path=${encodeURIComponent(job.image_url)}`,
     seed, width: job.width, height: job.height, edit_method: job.edit_method,
     creative_freedom: job.creative_freedom ?? undefined, duration_ms: Date.now() - started
   });
 }
 
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    req.setEncoding("utf8");
-    let body = "";
-    req.on("data", (chunk) => {
-      body += chunk;
-      if (body.length > 1_000_000) reject(new Error("body too large"));
-    });
-    req.on("end", () => resolve(body));
-    req.on("error", reject);
-  });
+async function readBody(req, binary = false) {
+  if (!binary) req.setEncoding("utf8");
+  const chunks = [];
+  let size = 0;
+  const limit = binary ? 25_000_000 : 1_000_000;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > limit) {
+      // Drain the remaining request without buffering it so the caller gets a 413.
+      req.resume();
+      throw new RangeError(binary ? "Image too large (max 25 MB)." : "Request exceeds one million characters.");
+    }
+    chunks.push(chunk);
+  }
+  return binary ? Buffer.concat(chunks, size) : chunks.join("");
 }
 
 function sendJson(res, status, value) {
@@ -119,7 +137,10 @@ function sendJson(res, status, value) {
   res.end(body);
 }
 
-const brandAssets = new Map([
+const assets = new Map([
+  ...["/", "/index.html"].map(url => [url, [path.join(__dirname, "public", "index.html"), "text/html; charset=utf-8"]]),
+  ...["layout", "selection", "gallery", "image-actions", "conversation-state", "job-queue", "effort"].map(name =>
+    ["/" + name + ".js", [path.join(__dirname, "public", name + ".js"), "text/javascript; charset=utf-8"]]),
   ["/chatdiffusion.woff2", [path.join(__dirname, "public", "chatdiffusion.woff2"), "font/woff2"]],
   ["/favicon.ico", [path.join(__dirname, "..", "icon.png"), "image/png"]]
 ]);
@@ -127,28 +148,13 @@ const brandAssets = new Map([
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
-  if (req.method === "GET" && brandAssets.has(url.pathname)) {
-    const [file, type] = brandAssets.get(url.pathname);
+  if (req.method === "GET" && assets.has(url.pathname)) {
+    const [file, type] = assets.get(url.pathname);
     fs.readFile(file, (err, data) => {
       if (err) return res.writeHead(404).end();
-      res.writeHead(200, {"Content-Type": type, "Cache-Control": "no-cache"});
+      res.writeHead(200, {"Content-Type": type, "Cache-Control": "no-store"});
       res.end(data);
     });
-    return;
-  }
-
-  if (req.method === "GET" && ["/layout.js", "/selection.js", "/gallery.js", "/image-actions.js"].includes(url.pathname)) {
-    res.writeHead(200, {"Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store"});
-    fs.createReadStream(path.join(__dirname, "public", url.pathname.slice(1))).pipe(res);
-    return;
-  }
-
-  if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store"
-    });
-    fs.createReadStream(path.join(__dirname, "public", "index.html")).pipe(res);
     return;
   }
 
@@ -175,26 +181,32 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "POST" && url.pathname === "/api/upload") {
-    // Start-from-image: raw image bytes in, stored by the backend next to
-    // its renders so it can be used as an img2img init. Binary-safe read
-    // (readBody() is for JSON text).
+  if (url.pathname === "/api/models/thinking" && ["GET", "POST"].includes(req.method)) {
+    res.setHeader("Cache-Control", "no-store");
     try {
-      const chunks = [];
-      let size = 0;
-      await new Promise((resolve, reject) => {
-        req.on("data", (c) => {
-          size += c.length;
-          if (size > 25_000_000) { reject(new Error("image too large (max 25MB)")); req.destroy(); return; }
-          chunks.push(c);
-        });
-        req.on("end", resolve);
-        req.on("error", reject);
-      });
-      const fwd = await fetch(`${BACKEND_URL}/upload`, { method: "POST", body: Buffer.concat(chunks) });
+      if (req.method === "POST") {
+        if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json" ||
+            (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) {
+          return sendJson(res, 403, {error: "Use a same-origin JSON request."});
+        }
+        const {action} = JSON.parse(await readBody(req)) ?? {};
+        return sendJson(res, 200, await backend.submit("/models/thinking", {action}));
+      }
+      const upstream = await fetch(BACKEND_URL + "/models/thinking");
+      return sendJson(res, upstream.status, await upstream.json());
+    } catch (err) {
+      return sendJson(res, err.status || (err instanceof SyntaxError ? 400 : 502), {error: err.message});
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/upload") {
+    try {
+      const body = await readBody(req, true);
+      const upload = url.searchParams.get("draft") === "1" ? "/upload?draft=1" : "/upload";
+      const fwd = await fetch(BACKEND_URL + upload, { method: "POST", body });
       sendJson(res, fwd.status, await fwd.json());
     } catch (err) {
-      sendJson(res, 500, { error: String(err.message || err) });
+      sendJson(res, err instanceof RangeError ? 413 : 502, { error: String(err.message || err) });
     }
     return;
   }
@@ -235,20 +247,24 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const preview = url.searchParams.get("thumbnail") === "1";
-      const upstream = await backend.fetchImage(imagePath + (preview ? "?thumbnail=1" : ""));
+      const controller = new AbortController();
+      res.once("close", () => {
+        if (!res.writableFinished) controller.abort();
+      });
+      const upstream = await backend.fetchImage(imagePath + (preview ? "?thumbnail=1" : ""), {
+        signal: controller.signal
+      });
       res.writeHead(200, {
         "Content-Type": upstream.headers.get("content-type") || "image/png",
         "Cache-Control": "max-age=31536000, immutable"
       });
-      const reader = upstream.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        res.write(value);
-      }
-      res.end();
+      await pipeline(upstream.body, res);
     } catch (err) {
-      sendJson(res, 502, { error: String(err?.message || err) });
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
+      } else {
+        sendJson(res, 502, { error: String(err?.message || err) });
+      }
     }
     return;
   }
@@ -259,7 +275,8 @@ const server = http.createServer(async (req, res) => {
     let body;
     try {
       body = JSON.parse(await readBody(req));
-    } catch {
+    } catch (err) {
+      if (err instanceof RangeError) return sendJson(res, 413, {error: err.message});
       sendJson(res, 400, { error: "invalid JSON body" });
       return;
     }
@@ -268,20 +285,22 @@ const server = http.createServer(async (req, res) => {
         if (route === "/branch") sendJson(res, 201, await backend.submit(route, body));
         else sendJson(res, 202, await submit(body, route));
       } catch (err) {
-        sendJson(res, 400, { error: String(err.message || err) });
+        sendJson(res, err.status || (err.cause ? 502 : 400), {
+          error: String(err.message || err), error_code: err.code, retry: err.retry
+        });
       }
       return;
     }
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-store",
       "X-Accel-Buffering": "no"
     });
     const emit = (event) => res.write(JSON.stringify(event) + "\n");
     try {
       await generate(body, route, emit);
     } catch (err) {
-      emit({ type: "error", message: String(err?.message || err) });
+      emit({ type: "error", message: String(err?.message || err), error_code: err.code, retry: err.retry });
     }
     res.end();
     return;
@@ -291,19 +310,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  const announce = () =>
-    console.log(`ChatDiffusion running at http://${HOST}:${server.address().port}`);
-  announce();
-  // The Pinokio launcher matches this line against a small rolling window of
-  // terminal output, which can miss a one-shot print under bursty output.
-  // When ANNOUNCE_REPEAT is set (launcher only), re-print it every few
-  // seconds for a while so the launcher reliably captures the URL.
-  let repeat = Number(process.env.ANNOUNCE_REPEAT) || 0;
-  if (repeat > 0) {
-    const timer = setInterval(() => {
-      announce();
-      if (--repeat <= 0) clearInterval(timer);
-    }, 3000);
-    timer.unref();
-  }
+  console.log(`ChatDiffusion running at http://${HOST}:${server.address().port}`);
 });

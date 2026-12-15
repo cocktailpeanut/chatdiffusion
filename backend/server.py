@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -16,7 +17,12 @@ from urllib.parse import parse_qs, urlsplit
 import conversation
 import creative_freedom
 import engine46
+import effort
+import optional_models
 import image_actions
+import library
+import reply_actions
+from job_errors import InferenceError, describe_failure
 from render_process import InferenceSession
 
 OUTPUT_DIR = os.environ.get("IDEOGRAM_OUTPUT_DIR") or os.path.join(
@@ -26,6 +32,8 @@ jobs = {}
 jobs_lock = threading.Lock()
 job_queue = queue.Queue()
 job_revision = 0
+retired_revision = 0
+RECENT_FINISHED = 128
 queue_instance = uuid.uuid4().hex
 thumbnail_slots = threading.BoundedSemaphore(2)
 
@@ -41,32 +49,51 @@ def thumbnail(path):
         return buffer.getvalue()
 
 
+def _publish_locked(job):
+    """Under jobs_lock, publish a revision and bound the recent completion log."""
+    global job_revision, retired_revision
+    job_revision += 1
+    job["revision"] = job_revision
+    jobs[job["id"]] = job
+    if job["status"] in ("done", "error") and len(jobs) > RECENT_FINISHED:
+        finished = sorted((j["revision"], key) for key, j in jobs.items()
+                          if j["status"] in ("done", "error"))
+        for revision, key in finished[:-RECENT_FINISHED]:
+            del jobs[key]
+            retired_revision = revision
+
+
 def update_job(job, **changes):
-    global job_revision
     with jobs_lock:
-        job_revision += 1
-        job.update(changes, revision=job_revision)
+        job.update(changes)
+        _publish_locked(job)
 
 
 def public_job(job):
     fields = ("id", "created", "started_at", "stages", "status", "phase", "progress", "meta", "seed", "width", "height",
               "image", "init_image", "reference_image", "reference_images", "lora", "edit_size", "edit_method", "duration_ms", "error",
-              "action", "reply", "offer", "choices", "creative_freedom", "factor", "expansion", "selection_bounds", "engine")
-    return dict({key: job[key] for key in fields if key in job}, can_vary=image_actions.can_vary(job))
+              "effort", "steps", "renderer",
+              "error_code", "retry", "canvas", "decision", "action", "reply", "offer", "choices", "creative_freedom", "factor", "expansion", "selection_bounds", "engine")
+    item = {key: job[key] for key in fields if key in job}
+    item.update(can_vary=image_actions.can_vary(job), canvas_pending=job["status"] in ("queued", "running"))
+    if job["status"] == "done" and job.get("action") == "chat":
+        item["suggested_actions"] = reply_actions.suggestions(job)
+    return item
 
 
 def enqueue(batch):
-    global job_revision
+    for settings in batch:
+        library.keep_uploads(OUTPUT_DIR, [settings.get("init_image"), *settings.get("reference_images", [])])
     accepted = []
     with jobs_lock:
         for settings in batch:
             job_id = uuid.uuid4().hex[:12]
-            job_revision += 1
-            job = jobs[job_id] = {
-                "id": job_id, "created": time.time(), "revision": job_revision,
+            job = {
+                "id": job_id, "created": time.time(),
                 "status": "queued", "progress": {"value": 0, "max": 0},
                 "requested_freedom": creative_freedom.DEFAULT, "selection": None, **settings,
             }
+            _publish_locked(job)
             accepted.append(public_job(job))
             job_queue.put(job_id)
     response = {"job_id": accepted[0]["id"], "item": accepted[0]}
@@ -129,145 +156,198 @@ def recent_edit_requests(image_id):
     return list(reversed(requests))
 
 
-def save_entry(entry):
-    filename = os.path.join(OUTPUT_DIR, entry["id"] + ".json")
-    with open(filename + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(entry, f)
-    os.replace(filename + ".tmp", filename)
-
-
 def create_branch(body):
     """Publish a history link to all tabs without starting an inference job."""
-    global job_revision
     meta = conversation.branch_meta(OUTPUT_DIR, body.get("source"), body.get("side", "assistant"), body.get("origin"))
     entry = dict(id=uuid.uuid4().hex[:12], created=time.time(), action="branch", status="done", meta=meta)
-    save_entry(entry)
+    entry["canvas"] = library.canvas(entry, lambda key: library.load(OUTPUT_DIR, key),
+                                     lambda key: (Path(OUTPUT_DIR) / (key + ".png")).is_file())
+    library.save(OUTPUT_DIR, entry)
     with jobs_lock:
-        job_revision += 1
-        jobs[entry["id"]] = dict(entry, revision=job_revision)
+        _publish_locked(dict(entry))
     return {"item": entry}
 
 
 def finish(job, started, **result):
     duration = round((time.monotonic() - started) * 1000)
-    engine = {"chat": "qwen3-vl", "upscale": "realesrgan"}.get(result.get("action"), "ideogram4.6")
+    engine = result.pop("engine", None) or {"chat": "qwen3-vl", "upscale": "realesrgan"}.get(result.get("action"), "ideogram4.6")
+    result["effort"] = job.get("effort", effort.DEFAULT)
     entry = dict(id=job["id"], created=job["created"], duration_ms=duration, meta=job["meta"],
                  engine=engine, **result)
-    save_entry(entry)
+    entry["canvas"] = entry["id"] if entry.get("image") else job.get("canvas")
+    if job.get("decision"):
+        entry["decision"] = job["decision"]
+    library.save(OUTPUT_DIR, entry)
     update_job(job, status="done", **entry)
 
 
 def worker():
     session = InferenceSession()
+    idle_seconds = 300
     while True:
         try:
-            job_id = job_queue.get(timeout=300)
+            job_id = job_queue.get(timeout=idle_seconds)
         except queue.Empty:
             session.close()
             continue
-        job = jobs[job_id]
         try:
-            started = time.monotonic()
-            update_job(job, status="running", phase="loading_model", started_at=time.time())
-
-            def on_progress(step, total):
-                progress = {"value": step, "max": total}
-                if total == 0:
-                    progress["unit"] = "tokens"
-                update_job(job, progress=progress)
-
-            def on_phase(phase):
-                update_job(job, phase=phase, progress={"value": 0, "max": 0})
-
-            if "mode" in job:
-                request = conversation.context(OUTPUT_DIR, job)
-                if request["active"] and request["attachments"]:
-                    update_job(job, meta=dict(job["meta"], first_number=2))
-                result = session.request(request, on_phase=on_phase,
-                                         on_text=lambda text: update_job(job, action="chat", reply=text))
-                if result["action"] == "chat":
-                    extra = {key: result.pop(key) for key in ("pending_instruction", "offer_refs") if key in result}
-                    if extra:
-                        update_job(job, meta=dict(job["meta"], **extra))
-                    finish(job, started, **result)
-                    continue
-                files = result["images"]
-                instruction = result.get("art_caption") or result["instruction"]
-                meta = dict(job["meta"], edit=result["action"] == "edit", render_prompt=result["instruction"])
-                if "style_reference" in result:
-                    meta["style_reference"] = result["style_reference"]
-                update_job(job, action=result["action"], instruction=instruction, meta=meta,
-                           init_image=files[0] if files else None, reference_images=files[1:],
-                           reference_image=files[1] if len(files) > 1 else None,
-                           phase="loading_model", stages=engine46.render_stages(instruction, bool(files), job["requested_freedom"]))
-            base = job["init_image"]
-            extras = job["reference_images"]
-            compose = bool(base and job["action"] == "generate")
-            if base:
-                with jobs_lock:
-                    parent_job = jobs.get(base[:-4])
-                    failed = parent_job and parent_job["status"] == "error"
-                base_path = os.path.join(OUTPUT_DIR, base)
-                if failed or not os.path.isfile(base_path):
-                    raise ValueError("The source image did not finish. Select an earlier image or start a new creation.")
-                if job["action"] == "upscale":
-                    session.close()
-                    result = session.request(dict(operation="upscale", reference=base_path, factor=job["factor"],
-                                                  output=os.path.join(OUTPUT_DIR, job_id + ".png")),
-                                             on_progress=on_progress, on_phase=on_phase)
-                    finish(job, started, action="upscale", edit_method="upscale", init_image=base,
-                           factor=job["factor"], width=job["width"], height=job["height"],
-                           image=f"/image/{job_id}.png", **result)
-                    continue
-                if compose:
-                    update_job(job, edit_method="compose")
-                elif job["selection"] is None and not job.get("expansion") and not job.get("variation"):
-                    width, height = engine46.canvas(base_path, job["edit_size"])
-                    update_job(job, width=width, height=height, edit_method="edit")
-            elif not engine46.has_caption(job["instruction"], False):
-                update_job(job, creative_freedom=job["requested_freedom"])
-            effective = engine46.generate(
-                prompt=job["instruction"], width=job["width"], height=job["height"], seed=job["seed"],
-                output_path=os.path.join(OUTPUT_DIR, job_id + ".png"),
-                init_image=os.path.join(OUTPUT_DIR, base) if base else None,
-                reference_images=[os.path.join(OUTPUT_DIR, name) for name in extras], lora=job["lora"],
-                history=recent_edit_requests(base[:-4]) if base and job.get("edit_method") == "edit" and not job.get("variation") else None,
-                selection=job["selection"], compose=compose, session=session, freedom=job["requested_freedom"],
-                expansion=job.get("expansion"),
-                style_reference=job["meta"].get("style_reference") if "mode" in job or job.get("variation") else None,
-                on_progress=on_progress, on_phase=on_phase,
-            )
-            image = f"/image/{job_id}.png"
-            sidecar = {
-                "image": image, "action": job["action"],
-                "width": job["width"], "height": job["height"], "seed": job["seed"],
-                "preset": engine46.PRESET, "caption": None if "instruction_caption" in effective else effective,
-            }
-            if "creative_freedom" in job:
-                sidecar["creative_freedom"] = job["creative_freedom"]
-            if base:
-                sidecar.update(init_image=base, edit_method=job["edit_method"], edit_size=job["edit_size"])
-                if job.get("expansion"):
-                    sidecar["expansion"] = job["expansion"]
-                if job["selection"] is not None:
-                    sidecar["selection_bounds"] = job["selection_bounds"]
-                if "instruction_caption" in effective:
-                    sidecar["instruction_caption"] = effective["instruction_caption"]
-            if extras:
-                sidecar.update(reference_images=extras, reference_image=extras[0])
-            if job["lora"]:
-                sidecar["lora"] = job["lora"]
-            finish(job, started, **sidecar)
-        except Exception as err:
-            detail = str(err)
-            if job["init_image"] and ("out of memory" in detail.lower() or "allocation on device" in detail.lower()):
-                detail = (f"The {job['width']} × {job['height']} edit with "
-                          f"{1 + len(job['reference_images'])} image(s) ran out of memory. "
-                          f"Choose a smaller output size or remove a reference. {detail}")
-            update_job(job, status="error", error=detail)
+            job = jobs[job_id]
+            process_job(job, session)
+            idle_seconds = 300 if job.get("action") == "chat" else 90
         finally:
-            job.pop("selection", None)
             job_queue.task_done()
+
+
+def process_job(job, session):
+    started = phase_start = time.monotonic()
+    phase_ms = {}
+
+    def record_phase():
+        nonlocal phase_start
+        now = time.monotonic()
+        phase = job["phase"]
+        phase_ms[phase] = phase_ms.get(phase, 0) + round((now - phase_start) * 1000)
+        phase_start = now
+
+    try:
+        update_job(job, status="running", phase="loading_model", started_at=time.time())
+
+        def on_progress(step, total):
+            progress = {"value": step, "max": total}
+            if total == 0:
+                progress["unit"] = "tokens"
+            update_job(job, progress=progress)
+
+        def on_phase(phase):
+            record_phase()
+            update_job(job, phase=phase, progress={"value": 0, "max": 0})
+
+        reply = prepare_turn(job, session, on_phase) if "mode" in job else None
+        if reply is None:
+            reply = render_job(job, session, on_progress, on_phase)
+        finish(job, started, **reply)
+    except Exception as err:
+        update_job(job, status="error", **describe_failure(job, err, OUTPUT_DIR))
+    finally:
+        record_phase()
+        print(json.dumps({
+            "job": job["id"], "status": job["status"], "mode": job.get("mode"),
+            "decision": job.get("decision"), "action": job.get("action"),
+            "offer": job.get("offer"), "choice_count": len(job.get("choices") or []),
+            "action_check_error": job.get("action_check_error"),
+            "images": int(bool(job.get("init_image"))) + len(job.get("reference_images") or []),
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+            "last_phase": job["phase"], "phase_ms": phase_ms, "error_code": job.get("error_code"),
+        }), file=sys.stderr, flush=True)
+        job.pop("selection", None)
+        if job.pop("thinking_reserved", False):
+            optional_models.thinking.release()
+
+
+def prepare_turn(job, session, on_phase):
+    """Complete a text reply or bind the render settings to this same job."""
+    request = conversation.context(OUTPUT_DIR, job)
+    if request["active"] and request["attachments"]:
+        update_job(job, meta=dict(job["meta"], first_number=2))
+    try:
+        result = session.request(request, on_phase=on_phase,
+                                 on_text=lambda text: update_job(job, action="chat", reply=text))
+    except InferenceError as exc:
+        # The worker enters this phase only after sending the complete answer.
+        if job.get("phase") != "actions" or not job.get("reply"):
+            raise
+        update_job(job, action_check_error=exc.code)
+        result = dict(action="chat", decision=None, reply=job["reply"])
+    update_job(job, decision=result.pop("decision"))
+    if result["action"] == "chat":
+        canvas = request["active"] or next(iter(request["attachments"]), None)
+        update_job(job, canvas=canvas[:-4] if canvas else None)
+        extra = {key: result.pop(key) for key in ("pending_instruction", "focus_refs", "offer_refs", "proposal") if key in result}
+        if extra:
+            update_job(job, meta=dict(job["meta"], **extra))
+        return result
+    files = result["images"]
+    instruction = result.get("art_caption") or result["instruction"]
+    meta = dict(job["meta"], edit=result["action"] == "edit", render_prompt=result["instruction"])
+    if "style_reference" in result:
+        meta["style_reference"] = result["style_reference"]
+    on_phase("loading_model")
+    update_job(job, action=result["action"], instruction=instruction, meta=meta,
+               init_image=files[0] if files else None, reference_images=files[1:],
+               reference_image=files[1] if len(files) > 1 else None,
+               stages=engine46.render_stages(instruction, bool(files), job["requested_freedom"]))
+    return None
+
+
+def render_job(job, session, on_progress, on_phase):
+    job_id = job["id"]
+    base = job["init_image"]
+    extras = job["reference_images"]
+    compose = bool(base and job["action"] == "generate")
+    if base:
+        with jobs_lock:
+            parent_job = jobs.get(base[:-4])
+            failed = parent_job and parent_job["status"] == "error"
+        base_path = os.path.join(OUTPUT_DIR, base)
+        if failed or not os.path.isfile(base_path):
+            raise ValueError("The source image did not finish. Select an earlier image or start a new creation.")
+        if job["action"] == "upscale":
+            session.close()
+            result = session.request(dict(operation="upscale", reference=base_path, factor=job["factor"],
+                                          output=os.path.join(OUTPUT_DIR, job_id + ".png")),
+                                     on_progress=on_progress, on_phase=on_phase)
+            return dict(action="upscale", edit_method="upscale", init_image=base,
+                        factor=job["factor"], width=job["width"], height=job["height"],
+                        image=f"/image/{job_id}.png", **result)
+        if compose:
+            update_job(job, edit_method="compose")
+        elif job["selection"] is None and not job.get("expansion") and not job.get("variation"):
+            width, height = engine46.canvas(base_path, job["edit_size"])
+            update_job(job, width=width, height=height, edit_method="edit")
+    elif not engine46.has_caption(job["instruction"], False):
+        update_job(job, creative_freedom=job["requested_freedom"])
+    level = job.get("effort", effort.DEFAULT)
+    steps = effort.steps(level, lora=job["lora"], selection=job["selection"],
+                         expansion=job.get("expansion"), style=job["meta"].get("style_reference"))
+    # Adapter injection and masked sampling rely on the full Comfy pipeline.
+    renderer = ("comfy" if job["lora"] or job["selection"] is not None or job.get("expansion")
+                else job.get("renderer", "comfy"))
+    update_job(job, steps=steps, renderer=renderer)
+    effective = engine46.generate(
+        steps=steps, effort=level, backend=renderer,
+        prompt=job["instruction"], width=job["width"], height=job["height"], seed=job["seed"],
+        output_path=os.path.join(OUTPUT_DIR, job_id + ".png"),
+        init_image=os.path.join(OUTPUT_DIR, base) if base else None,
+        reference_images=[os.path.join(OUTPUT_DIR, name) for name in extras], lora=job["lora"],
+        history=recent_edit_requests(base[:-4]) if base and job.get("edit_method") == "edit" and not job.get("variation") else None,
+        selection=job["selection"], compose=compose, session=session, freedom=job["requested_freedom"],
+        expansion=job.get("expansion"),
+        style_reference=job["meta"].get("style_reference") if "mode" in job or job.get("variation") else None,
+        on_progress=on_progress, on_phase=on_phase,
+    )
+    image = f"/image/{job_id}.png"
+    sidecar = {
+        "image": image, "action": job["action"],
+        "width": job["width"], "height": job["height"], "seed": job["seed"],
+        "steps": steps, "renderer": renderer,
+        "preset": engine46.PRESET if steps == 12 else "euler_6",
+        "caption": None if "instruction_caption" in effective else effective,
+    }
+    if "creative_freedom" in job:
+        sidecar["creative_freedom"] = job["creative_freedom"]
+    if base:
+        sidecar.update(init_image=base, edit_method=job["edit_method"], edit_size=job["edit_size"])
+        if job.get("expansion"):
+            sidecar["expansion"] = job["expansion"]
+        if job["selection"] is not None:
+            sidecar["selection_bounds"] = job["selection_bounds"]
+        if "instruction_caption" in effective:
+            sidecar["instruction_caption"] = effective["instruction_caption"]
+    if extras:
+        sidecar.update(reference_images=extras, reference_image=extras[0])
+    if job["lora"]:
+        sidecar["lora"] = job["lora"]
+    return sidecar
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -291,16 +371,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "Invalid queue cursor."})
                 return
             with jobs_lock:
+                # A sleeping tab can miss completions. Return all live jobs
+                # alongside a request to merge saved history before advancing.
+                expired = after < retired_revision
                 snapshot = {"instance": queue_instance, "cursor": job_revision,
-                            "items": [public_job(job) for job in jobs.values() if job["revision"] > after]}
+                            "history_required": expired,
+                            "items": [public_job(job) for job in jobs.values() if expired or job["revision"] > after]}
             self.send_json(200, snapshot)
+            return
+        if self.path == "/models/thinking":
+            self.send_json(200, optional_models.thinking.status())
             return
         if self.path == "/health":
             ready = engine46.available()
             self.send_json(200, {"status": "ok" if ready else "missing_weights", "engine": "ideogram4.6",
                                  "features": {"chat": ready, "branch": True, "text_to_image": ready, "native_edit": ready, "selection_edit": ready,
-                                              "creative_freedom": creative_freedom.LEVELS,
-                                              "upscale": [2, 4] if image_actions.MODEL.is_file() else [],
+                                              "creative_freedom": creative_freedom.LEVELS, "efforts": effort.LEVELS,
+                                              "mlx": engine46.mlx_available(),
+                                              "upscale": [2, 4] if image_actions.upscale_ready() else [],
                                               "expand": ready, "variations": [2, 4] if ready else [],
                                               "max_references": engine46.MAX_REFERENCES, "loras": sorted(engine46.available_loras())}})
             return
@@ -309,42 +397,43 @@ class Handler(BaseHTTPRequestHandler):
             job_id = self.path[len("/job/"):]
             with jobs_lock:
                 job = jobs.get(job_id)
+                if job:
+                    job = public_job(job)
+            if job is None:
+                saved = library.load(OUTPUT_DIR, job_id)
+                if saved and (saved.get("image") or saved.get("action") == "chat"):
+                    job = public_job(dict(saved, status="done"))
             if job is None or job.get("action") == "branch":
                 self.send_json(404, {"error": "unknown job"})
                 return
             self.send_json(200, {
                 "action": job.get("action"), "reply": job.get("reply"), "choices": job.get("choices"),
-                "offer": job.get("offer"), "stages": job["stages"],
+                "offer": job.get("offer"), "stages": job.get("stages", []),
+                "suggested_actions": job.get("suggested_actions", []),
                 "status": job["status"],
                 "phase": job.get("phase"),
-                "progress": job["progress"],
+                "progress": job.get("progress"),
                 "image_url": job.get("image"),
-                "width": job["width"],
-                "height": job["height"],
+                "width": job.get("width"),
+                "height": job.get("height"),
                 "edit_method": job.get("edit_method"),
                 "creative_freedom": job.get("creative_freedom"),
-                "error": job.get("error"),
+                "effort": job.get("effort"), "steps": job.get("steps"), "renderer": job.get("renderer"),
+                "engine": job.get("engine"),
+                "error": job.get("error"), "error_code": job.get("error_code"), "retry": job.get("retry"),
+                "canvas": job.get("canvas"), "canvas_pending": job["canvas_pending"], "decision": job.get("decision"),
             })
             return
 
         if self.path == "/history":
-            items = []
-            for fn in os.listdir(OUTPUT_DIR):
-                if not fn.endswith(".json"):
-                    continue
-                try:
-                    with open(os.path.join(OUTPUT_DIR, fn)) as f:
-                        entry = json.load(f)
-                    if (entry.get("action") == "branch" or (entry.get("action") == "chat" and entry.get("reply"))
-                            or os.path.isfile(os.path.join(OUTPUT_DIR, f"{entry.get('id')}.png"))):
-                        if "creative_freedom" not in entry and text_source(entry):
-                            # Pre-selector text renders used both Magic Prompt passes.
-                            entry["creative_freedom"] = "high"
-                        entry["can_vary"] = image_actions.can_vary(entry)
-                        items.append(entry)
-                except (OSError, json.JSONDecodeError, AttributeError):
-                    continue
-            items.sort(key=lambda e: e.get("created", 0), reverse=True)
+            items = list(library.history(OUTPUT_DIR))
+            for entry in items:
+                if "creative_freedom" not in entry and text_source(entry):
+                    # Pre-selector text renders used both Magic Prompt passes.
+                    entry["creative_freedom"] = "high"
+                entry["can_vary"] = image_actions.can_vary(entry)
+                if entry.get("action") == "chat":
+                    entry["suggested_actions"] = reply_actions.suggestions(entry)
             self.send_json(200, {"items": items})
             return
 
@@ -358,24 +447,31 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if preview:
                     data = thumbnail(path)
+                    source, size = BytesIO(data), len(data)
                 else:
-                    with open(path, "rb") as f:
-                        data = f.read()
+                    size = os.path.getsize(path)
+                    source = open(path, "rb")
             except (OSError, ValueError):
                 self.send_json(404, {"error": "image unavailable"})
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg" if preview else "image/png")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "max-age=31536000, immutable")
-            self.end_headers()
-            self.wfile.write(data)
+            with source:
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg" if preview else "image/png")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "max-age=31536000, immutable")
+                    self.end_headers()
+                    shutil.copyfileobj(source, self.wfile, length=128 * 1024)
+                except ConnectionError:
+                    # The browser cancelled an image request or left the gallery.
+                    return
             return
 
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path == "/upload":
+        url = urlsplit(self.path)
+        if url.path == "/upload":
             # Store a user image next to the renders so it can serve as an
             # img2img init (same id namespace and validation as job outputs).
             try:
@@ -399,13 +495,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "not a decodable image"})
                 return
             image_id = uuid.uuid4().hex[:12]
-            os.makedirs(OUTPUT_DIR, exist_ok=True)
-            img.save(os.path.join(OUTPUT_DIR, f"{image_id}.png"))
+            try:
+                library.store_upload(OUTPUT_DIR, img, image_id, draft=parse_qs(url.query).get("draft") == ["1"])
+            except OSError:
+                self.send_json(500, {"error": "Could not save the upload. Check the output folder and free space."})
+                return
             self.send_json(200, {"image_id": image_id, "width": img.width, "height": img.height})
             return
 
         image_routes = ("/upscale", "/expand", "/variations")
-        if self.path not in ("/branch", "/generate", "/edit", "/chat", "/regenerate", *image_routes):
+        if self.path not in ("/models/thinking", "/branch", "/generate", "/edit", "/chat", "/regenerate", *image_routes):
             self.send_json(404, {"error": "not found"})
             return
         try:
@@ -417,6 +516,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if not isinstance(body, dict):
             self.send_json(400, {"error": "expected an object"})
+            return
+        if self.path == "/models/thinking":
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                self.send_json(415, {"error": "Use a JSON request."})
+                return
+            try:
+                self.send_json(200, optional_models.thinking.change(body.get("action")))
+            except (ValueError, OSError) as exc:
+                self.send_json(409, {"error": str(exc)})
+            return
+        level = body.get("effort", effort.DEFAULT)
+        renderer = body.get("renderer", "comfy")
+        if level not in effort.LEVELS or renderer not in ("comfy", "mlx"):
+            self.send_json(400, {"error": "Invalid effort or renderer."})
+            return
+        if renderer == "mlx" and not engine46.mlx_available():
+            self.send_json(400, {"error": "MLX is unavailable. Select the standard renderer."})
             return
         if self.path == "/branch":
             try:
@@ -434,6 +550,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as err:
                 self.send_json(400, {"error": str(err)})
                 return
+            if self.path == "/variations":
+                for item in batch:
+                    item.update(effort=level, renderer=renderer)
             self.send_json(200, enqueue(batch))
             return
         editing = self.path == "/edit"
@@ -464,6 +583,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if chatting:
             mode = body.get("mode", "auto")
+            accept_offer = body.get("accept_offer", False)
+            choice_id = body.get("choice_id")
+            if choice_id is not None and (not isinstance(choice_id, str) or not library.ID.fullmatch(choice_id)
+                                          or mode != "auto" or base or extras or accept_offer):
+                self.send_json(400, {"error": "Choose one image from the original turn in Auto mode."})
+                return
+            if type(accept_offer) is not bool or (accept_offer and (mode not in ("edit", "generate") or base or extras)):
+                self.send_json(400, {"error": "Accept a proposal using its original mode and references."})
+                return
             if (mode not in conversation.MODES or selection is not None or (base and mode != "edit")
                     or len(instruction) > 16000):
                 self.send_json(400, {"error": "Check the chat mode, edit target and message length (max 16,000 characters)."})
@@ -486,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(503, {"error": "Ideogram 4.6 is not fully installed. Run Install in Pinokio."})
             return
         lora = body.get("lora")
-        if lora is not None and lora not in engine46.available_loras():
+        if lora is not None and (not isinstance(lora, str) or lora not in engine46.available_loras()):
             self.send_json(400, {"error": "Unknown diffusion LoRA. Refresh the adapter list."})
             return
         seed = body.get("seed", time.time_ns() % 2**48)
@@ -544,6 +672,9 @@ class Handler(BaseHTTPRequestHandler):
                 meta.update(attachments=extras, first_number=2)
         if chatting:
             parent = meta.get("parent")
+            if (accept_offer or choice_id is not None) and not parent:
+                self.send_json(400, {"error": "Choose an action from a previous reply."})
+                return
             if parent is not None:
                 if not isinstance(parent, str) or not conversation.ID.fullmatch(parent):
                     self.send_json(400, {"error": "Invalid parent turn."})
@@ -554,9 +685,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(400, {"error": "Previous turn not found."})
                     return
             meta = {"message": instruction, "parent": parent, "attachments": extras}
-        stages = conversation.STAGES if chatting else engine46.render_stages(instruction, editing, freedom)
+        stages = (conversation.stages(level) if chatting else
+                  engine46.render_stages(instruction, editing, freedom))
         settings = {
-            "stages": stages, "requested_freedom": freedom,
+            "stages": stages, "requested_freedom": freedom, "effort": level, "renderer": renderer,
             "action": "pending" if chatting else ("edit" if editing else "generate"),
             "instruction": instruction, "edit_size": size,
             "width": width, "height": height, "seed": seed,
@@ -564,10 +696,23 @@ class Handler(BaseHTTPRequestHandler):
             "reference_image": extras[0] if extras else None, "lora": lora,
         }
         if chatting:
-            settings.update(mode=mode, pinned=base)
+            settings.update(mode=mode, pinned=base, accept_offer=accept_offer, choice_id=choice_id)
         if selection is not None:
             settings.update(edit_method="selection", selection_bounds=bounds)
-        self.send_json(200, enqueue([settings]))
+        if level == "thinking" and chatting and mode in ("auto", "chat"):
+            try:
+                optional_models.thinking.acquire()
+            except ValueError as exc:
+                self.send_json(409, {"error": str(exc)})
+                return
+            settings["thinking_reserved"] = True
+        try:
+            accepted = enqueue([settings])
+        except Exception:
+            if settings.get("thinking_reserved"):
+                optional_models.thinking.release()
+            raise
+        self.send_json(200, accepted)
 
 
 def main():
@@ -579,7 +724,9 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    library.expire_drafts(OUTPUT_DIR)
     engine46.USER_LORAS.mkdir(parents=True, exist_ok=True)
+    optional_models.thinking.status()  # Start local verification on restart. Never downloads.
     threading.Thread(target=worker, daemon=True).start()
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)

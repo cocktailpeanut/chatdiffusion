@@ -1,6 +1,6 @@
 // Submit jobs to the local Ideogram 4.6 renderer and stream their progress.
 
-const POLL_INTERVAL_MS = 1000;
+const POLL_INTERVAL_MS = 800;
 
 export class BackendClient {
   constructor(baseUrl) {
@@ -20,9 +20,9 @@ export class BackendClient {
       body: JSON.stringify(payload)
     });
     if (!res.ok) {
-      let detail = `${res.status}`;
-      try { detail = (await res.json()).error || detail; } catch {}
-      throw new Error(`backend rejected the job: ${detail}`);
+      const data = await res.json().catch(() => ({}));
+      throw Object.assign(new Error(data.error || `Backend returned ${res.status}`),
+        { status: res.status, code: data.error_code, retry: data.retry });
     }
     return res.json();
   }
@@ -39,12 +39,14 @@ export class BackendClient {
       const jobRes = await fetch(`${this.baseUrl}/job/${job_id}`);
       if (!jobRes.ok) throw new Error(`backend job lookup failed (${jobRes.status})`);
       const job = await jobRes.json();
-      if (job.status === "error") throw new Error(job.error || "generation failed");
+      if (job.status === "error") {
+        throw Object.assign(new Error(job.error || "Generation failed"), {code:job.error_code, retry:job.retry});
+      }
       if (job.reply && job.reply !== lastText) {
         lastText = job.reply;
         onText?.(lastText);
       }
-      delay = job.phase === "reply" ? 160 : POLL_INTERVAL_MS;
+      delay = ["intent", "reply", "references", "actions"].includes(job.phase) ? 160 : POLL_INTERVAL_MS;
       if (job.status === "done") return job;
       const phase = job.phase || job.status;
       if (onPhase && phase !== lastPhase) {
@@ -71,8 +73,8 @@ export class BackendClient {
   }
 
   // Streams the image bytes for a backend-relative image path.
-  async fetchImage(imagePath) {
-    const res = await fetch(`${this.baseUrl}${imagePath}`);
+  async fetchImage(imagePath, { signal } = {}) {
+    const res = await fetch(`${this.baseUrl}${imagePath}`, { signal });
     if (!res.ok) throw new Error(`backend image fetch responded ${res.status}`);
     return res;
   }

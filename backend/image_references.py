@@ -8,14 +8,22 @@ from dataclasses import dataclass
 ORDINALS = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth".split()
 POSITION = "|".join(ORDINALS) + r"|last|latest|original|previous|current|newest|\d{1,4}(?:st|nd|rd|th)"
 KIND = r"image|photo|picture|reference|upload|attachment|version|render"
-# Keep literal text requested for signs, posters, etc. out of the renumbering pass.
-QUOTED = r'''“[^”\n]*”|"[^"\n]*"'''
+# A single boundary for all reference parsing. Apostrophes in words are not quotes.
+LITERAL = re.compile(r'''(
+      "(?:\\.|[^"\\])*" | “[^”]*” | «[^»]*» | \x60[^\x60]*\x60
+    | ‘(?:’(?=\w)|[^’])*’
+    | (?<!\w)'(?:\\.|'(?=\w)|[^'\\])*'(?!\w)
+)''', re.VERBOSE)
+JOIN = r"(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or|vs\.?)\s+)"
+NUMBER_GROUP = re.compile(rf"\b({KIND})s\s+(#?\d{{1,4}}(?:{JOIN}#?\d{{1,4}})+)\b", re.I)
+POSITION_GROUP = re.compile(
+    rf"\b((?:{POSITION})(?:{JOIN}(?:the\s+)?(?:{POSITION}))+)\s+({KIND})s\b", re.I)
 MENTION = re.compile(
-    rf"{QUOTED}|\b(?:the\s+)?(?P<pos>{POSITION})\s+(?:(?P<scope>uploaded|generated)\s+)?"
+    rf"\b(?:the\s+)?(?P<pos>{POSITION})\s+(?:(?P<scope>uploaded|generated)\s+)?"
     rf"(?P<noun>{KIND}|one)\b|\b(?P<kind>{KIND})\s*(?:number\s*|#\s*)?(?P<number>\d{{1,4}})\b"
-    r"|(?<!\w)#(?P<hash>\d{1,4})\b", re.I)
-NUMBERED = re.compile(QUOTED + r"|\b((?:image|photo|picture|reference)\s*#?\s*)(\d{1,4})\b", re.I)
-IDEAS = re.compile(r"(?m)^\s*\d+[.)]\s+")
+    r"|(?<!\w)#(?P<hash>\d{1,2})\b", re.I)
+NUMBERED = re.compile(r"\b((?:image|photo|picture|reference)\s*#?\s*)(\d{1,4})\b", re.I)
+IDEAS = re.compile(r"(?m)^[ \t]*(\d+)[.)][ \t]+")
 TRANSFER = re.compile(r"\b(?:from|using|like|based on|match|copy|bring back|borrow|apply|style of|colors? of|use)\b", re.I)
 PLACEMENT = re.compile(r"^(?:please )?(?:put|place|insert|move|paste|add)\b.+?\b(?:in|into|on|onto|to|inside)\b", re.I)
 
@@ -24,14 +32,25 @@ class Unavailable(ValueError):
     """The user named an image that cannot be supplied on this branch."""
 
 
+def instructions(text):
+    """Hide lettering from decisions while retaining indices into the original text."""
+    return LITERAL.sub(lambda match: '"' + " " * (len(match[0]) - 2) + '"', text)
+
+
+def rewrite_instructions(text, transform):
+    parts = LITERAL.split(text)
+    parts[::2] = [transform(part) for part in parts[::2]]
+    return "".join(parts)
+
+
 def renumber(text, before, after):
     """Keep the text and the files in sync across filtering and canvas selection."""
     mapping = dict(zip(before, after))
     def replace(match):
-        if match[2] is None or int(match[2]) not in mapping:
+        if int(match[2]) not in mapping:
             return match[0]
         return match[1] + str(mapping[int(match[2])])
-    return NUMBERED.sub(replace, text)
+    return rewrite_instructions(text, lambda part: NUMBERED.sub(replace, expand_groups(part)))
 
 
 def choice_number(text, count):
@@ -52,15 +71,28 @@ def choice_number(text, count):
     return None
 
 
+def names_image(text):
+    return any((m["kind"] or m["noun"] or "").lower() not in ("", "one", "render")
+               for m in MENTION.finditer(text))
+
+
 def idea_number(message, history):
     """Explicit photo nouns take precedence over a preceding list of ideas."""
-    if len(history) < 2 or re.search(r"\b(?:image|picture|photo)\b", message, re.I):
+    if len(history) < 2:
         return None
-    headings = IDEAS.findall(history[-1][1])
-    if len(headings) >= 2 and re.search(r"\b(?:ideas?|options?|concepts?|prompts?|suggestions?)\b", history[-2][1], re.I):
-        selection = re.sub(r"^(?:generate|render|draw|make)\s+", "", message, flags=re.I)
-        return choice_number(selection, len(headings))
-    return None
+    headings = IDEAS.findall(instructions(history[-1][1]))
+    if len(headings) < 2:
+        return None
+    # Only parse a selection from a numbered list. Whether to act is Qwen's decision.
+    text = expand_groups(instructions(message))
+    if names_image(text):
+        return None
+    matches = re.findall(rf"\b(?:idea|option|concept)\s*#?\d+\b|(?<!\w)#\d{{1,2}}\b|"
+                         rf"\b(?:{POSITION})\s+(?:one|idea|option)\b", text, re.I)
+    if len(matches) == 1:
+        return choice_number(re.sub("^concept", "idea", matches[0], flags=re.I), len(headings))
+    text = re.sub(r"^(?:render|generate|draw|make)\s+", "", text.strip(), flags=re.I)
+    return choice_number(text, len(headings))
 
 
 @dataclass
@@ -73,6 +105,17 @@ class Selection:
         return renumber(self.text if text is None else text, self.labels, range(1, len(self.files) + 1))
 
 
+def expand_groups(text):
+    """Expand 'images 1, 3 and 5' or 'first and last photos' in unquoted text."""
+    def numbered(match):
+        return re.sub(r"#?(\d+)", lambda n: f"{match[1]} {n[1]}", match[2])
+
+    def positioned(match):
+        return re.sub(rf"\b(?:{POSITION})\b", lambda pos: f"{pos[0]} {match[2]}", match[1], flags=re.I)
+
+    return NUMBER_GROUP.sub(numbered, POSITION_GROUP.sub(positioned, text))
+
+
 def bind(req, action):
     """A current batch uses the composer's badges. Otherwise count in conversation order."""
     if req["pinned"]:
@@ -82,17 +125,9 @@ def bind(req, action):
     timeline = req["timeline"] + fresh
     if not timeline or idea_number(req["message"], req["previous"]) is not None:
         return None
-    text = req["message"]
-    # Allow "first and third photos" and "images 1 and 3" without treating
-    # unrelated numbers (e.g. the number of objects to draw) as image IDs.
-    text = re.sub(rf"\b({POSITION})\s+(and|or|vs\.?)\s+(?:the\s+)?({POSITION})\s+({KIND})s\b",
-                  r"\1 \4 \2 \3 \4", text, flags=re.I)
-    text = re.sub(rf"\b({KIND})s\s+#?(\d+)\s+(and|or|vs\.?)\s+#?(\d+)\b",
-                  r"\1 \2 \3 \1 \4", text, flags=re.I)
-    ideas = req["previous"] and IDEAS.search(req["previous"][-1][1])
-    shorthand = not ideas or any((m["kind"] or m["noun"]) and
-                                 (m["kind"] or m["noun"]).lower() not in ("one", "render")
-                                 for m in MENTION.finditer(text))
+    text = rewrite_instructions(req["message"], expand_groups)
+    ideas = req["previous"] and IDEAS.search(instructions(req["previous"][-1][1]))
+    explicit_image = names_image(instructions(text))
     selected = {}
 
     def add(name, number):
@@ -104,9 +139,11 @@ def bind(req, action):
 
     def replace(match):
         noun = (match["noun"] or match["kind"] or "").lower()
-        if not noun and not match["hash"]:
+        # A hash can be a bib number or a color. Only mix shorthand with
+        # explicit image numbers, or use it inside an active image picker.
+        if match["hash"] and not explicit_image:
             return match[0]
-        if (noun in ("one", "render") or match["hash"]) and not shorthand:
+        if noun in ("one", "render") and ideas and not explicit_image:
             return match[0]
         pos = (match["pos"] or "").lower()
         scope = (match["scope"] or "").lower()
@@ -134,17 +171,18 @@ def bind(req, action):
                               "You can also attach it again.")
         return "image " + str(add(pool[number - 1], number))
 
-    text = MENTION.sub(replace, text)
+    text = rewrite_instructions(text, lambda part: MENTION.sub(replace, part))
     if not selected:
         return None
     # One named donor often implies a target ("give it the hat from image 2").
     # Separate it from a single-image instruction ("remove the hat from image 2").
-    if len(selected) == 1 and action == "edit" and TRANSFER.search(text) and not re.match(
-            r"^(?:please )?(?:remove|erase|delete|crop|cut out|extract)\b", text, re.I):
+    direction = instructions(text)
+    if len(selected) == 1 and action == "edit" and TRANSFER.search(direction) and not re.match(
+            r"^(?:please )?(?:remove|erase|delete|crop|cut out|extract)\b", direction, re.I):
         if fresh and not any(f in selected for f in fresh):
             for i, name in enumerate(fresh, 2 if base else 1):
                 add(name, i)
-            if len(fresh) == 1 and PLACEMENT.search(text) and re.search(r"\bfrom image \d+\b", text, re.I):
+            if len(fresh) == 1 and PLACEMENT.search(direction) and re.search(r"\bfrom image \d+\b", direction, re.I):
                 text += f" The destination is image {selected[fresh[0]]}."
         elif base and base not in selected:
             add(base, 1)
@@ -160,7 +198,7 @@ def global_style(text, count, matched_style=None):
     """Only change how full-scene, multi-source art transfers are rendered."""
     if count < 3 or not re.search(r"\bstyle\b", text, re.I):
         return None
-    if re.search(QUOTED + r"|\b(?:only (?:on|the)|except|unchanged|identical|don't|do not|hair|clothing|outfit|"
+    if LITERAL.search(text) or re.search(r"\b(?:only (?:on|the)|except|unchanged|identical|don't|do not|hair|clothing|outfit|"
                  r"fashion|font|lettering|typography|logo|text|photorealistic|photographic|photo style)\b", text, re.I):
         return None
     match = re.search(r"\bstyle (?:of|from|in) image (\d{1,4})\b|\bimage (\d{1,4}) (?:as|for) "

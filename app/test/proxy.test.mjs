@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import {spawn} from "node:child_process";
+import {once} from "node:events";
+import {createServer} from "node:http";
+import {createInterface} from "node:readline";
+import {after, before, test} from "node:test";
+import {fileURLToPath} from "node:url";
+
+// Real HTTP in both directions, with an in-memory renderer and no model files.
+const parent = "abcdef123456";
+const id = "0123456789ab";
+const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255]);
+const failure = {
+  error:"Render failed", error_code:"out_of_memory",
+  retry:{width:512, height:512, changes:{width:512, height:512}}
+};
+const submissions = [], uploads = [];
+const proposal = {type:"edit", instruction:"Soften the shadows."};
+const streams = new Map();
+const renderer = createServer(async (req, res) => {
+  const json = (status, data) => {
+    res.writeHead(status, {"Content-Type":"application/json"});
+    res.end(JSON.stringify(data));
+  };
+  if (req.url === "/health") return json(200, {status:"ok"});
+  if (req.url === "/models/thinking") {
+    if (req.method === "GET") return json(200, {state:"missing"});
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    return json(200, JSON.parse(body));
+  }
+  if (req.url.startsWith("/upload")) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    uploads.push({url:req.url, bytes:Buffer.concat(chunks)});
+    return json(201, {image_id:id});
+  }
+  if (req.url === "/chat") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const request = JSON.parse(body);
+    submissions.push(request);
+    if (request.instruction === "invalid") {
+      return json(422, {error:"Invalid proposal", error_code:"invalid_request", retry:failure.retry});
+    }
+    const jobId = request.instruction === "Why?" ? parent : id;
+    return json(202, {job_id:jobId, item:{id:jobId, seed:42, stages:[], status:"queued", canvas_pending:true}});
+  }
+  if (req.url === "/job/" + parent) return json(200, {
+    status:"done", action:"chat", reply:"It reduces contrast.", offer:"edit", suggested_actions:[proposal]
+  });
+  if (req.url === "/job/" + id) return json(200, {status:"error", ...failure});
+  if (req.url === "/jobs?after=6") {
+    return json(200, {cursor:7, instance:"test", items:[{id, status:"error", ...failure}]});
+  }
+  if (req.url === "/history") return json(200, {items:[{id, action:"chat", reply:"done", canvas:parent}]});
+  if (req.url === "/image/preview.png?thumbnail=1") {
+    res.writeHead(200, {"Content-Type":"image/webp"});
+    return res.end(bytes);
+  }
+  if (["/image/interrupted.png", "/image/cancelled.png"].includes(req.url)) {
+    // Leave the stream open until the caller has actually received the first bytes.
+    streams.set(req.url, res);
+    res.writeHead(200, {"Content-Type":"image/png", "Content-Length":bytes.length * 2});
+    res.write(bytes);
+    return;
+  }
+  json(404, {error:"Unknown fixture"});
+});
+
+let child, origin;
+before(async () => {
+  renderer.listen(0, "127.0.0.1");
+  await once(renderer, "listening");
+  const backend = "http://127.0.0.1:" + renderer.address().port;
+  child = spawn(process.execPath, [fileURLToPath(new URL("../server.mjs", import.meta.url))], {
+    windowsHide:true, stdio:["ignore", "pipe", "inherit"],
+    env:{...process.env, PORT:"0", BACKEND_URL:backend}
+  });
+  const output = createInterface({input:child.stdout});
+  const ready = once(output, "line", {signal:AbortSignal.timeout(10000)});
+  await once(child, "spawn");
+  const [line] = await ready;
+  origin = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+  assert.ok(origin, line);
+});
+
+after(async () => {
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+  }
+  renderer.close();
+  renderer.closeAllConnections();
+});
+
+function request(path, options = {}) {
+  return fetch(origin + path, {signal:AbortSignal.timeout(5000), ...options});
+}
+
+function submit(body, respondAsync = true, route = "chat") {
+  const headers = {"Content-Type":"application/json"};
+  if (respondAsync) headers.Prefer = "respond-async";
+  return request("/api/" + route, {method:"POST", headers, body:JSON.stringify(body)});
+}
+
+test("the page loads both state modules from the local proxy", async () => {
+  const page = await (await request("/")).text();
+  for (const path of ["/conversation-state.js", "/job-queue.js", "/effort.js"]) {
+    assert.ok(page.includes(path));
+    const script = await request(path);
+    assert.equal(script.status, 200);
+    assert.match(script.headers.get("content-type"), /javascript/);
+    assert.ok((await script.text()).length);
+  }
+});
+
+test("the model endpoint forwards only JSON actions and effort stays independent of intent", async () => {
+  const route = "/api/models/thinking";
+  assert.equal((await (await request(route)).json()).state, "missing");
+  const invalid = await request(route, {method:"POST", body:'{"action":"remove"}'});
+  assert.equal(invalid.status, 403);
+  const result = await submit({action:"pause", url:"ignored"}, true, "models/thinking");
+  assert.deepEqual(await result.json(), {action:"pause"});
+  const chat = await submit({message:"Hello", effort:"thinking", renderer:"comfy"});
+  assert.equal(chat.status, 202);
+  assert.equal(submissions.at(-1).mode, "auto");
+  assert.equal(submissions.at(-1).effort, "thinking");
+  assert.equal(submissions.at(-1).renderer, "comfy");
+});
+
+test("only browser drafts opt in to cleanup, preserving raw upload bytes", async () => {
+  for (const suffix of ["", "?draft=1", "?draft=0"]) {
+    const result = await request("/api/upload" + suffix, {method:"POST", body:bytes});
+    assert.equal(result.status, 201);
+    assert.equal((await result.json()).image_id, id);
+    assert.deepEqual(uploads.at(-1), {url:suffix === "?draft=1" ? "/upload?draft=1" : "/upload", bytes});
+  }
+});
+
+test("oversized requests get a readable 413 without reaching the renderer", async () => {
+  const count = submissions.length;
+  const response = await submit({message:"x".repeat(1_000_001)});
+  assert.equal(response.status, 413);
+  assert.match((await response.json()).error, /million/);
+  assert.equal(submissions.length, count);
+});
+
+test("explicit proposal acceptance passes through, ordinary text stays in Auto", async () => {
+  const result = await submit({message:"Apply those changes.", mode:"edit", parent, accept_offer:true});
+  assert.equal(result.status, 202);
+  assert.equal((await result.json()).item.canvas_pending, true);
+  assert.equal(submissions.at(-1).accept_offer, true);
+  assert.equal(submissions.at(-1).mode, "edit");
+  assert.equal(submissions.at(-1).meta.parent, parent);
+  const pick = await submit({message:"Image 1", mode:"auto", parent, choice_id:id});
+  assert.equal(pick.status, 202);
+  await pick.json();
+  assert.equal(submissions.at(-1).choice_id, id);
+  const ordinary = await submit({message:"Apply those changes.", parent});
+  assert.equal(ordinary.status, 202);
+  await ordinary.json();
+  assert.equal(submissions.at(-1).mode, "auto");
+  assert.ok(!submissions.at(-1).accept_offer);
+  const count = submissions.length;
+  assert.equal((await submit({message:"bad", accept_offer:"yes"})).status, 400);
+  assert.equal((await submit({message:"bad", choice_id:"wrong"})).status, 400);
+  assert.equal((await submit({message:"bad", choice_id:id, accept_offer:true})).status, 400);
+  assert.equal((await submit({message:"bad", accept_offer:true}, true, "generate")).status, 400);
+  assert.equal(submissions.length, count);
+});
+
+test("a streamed follow-up separates the explanation from the saved proposal", async () => {
+  const result = await submit({message:"Why?"}, false);
+  const events = (await result.text()).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(events.find(event => event.type === "text").text, "It reduces contrast.");
+  const done = events.at(-1);
+  assert.equal(done.type, "done");
+  assert.equal(done.reply, "It reduces contrast.");
+  assert.deepEqual(done.suggested_actions, [proposal]);
+});
+
+test("async errors, queue snapshots and streamed failures preserve structured details", async () => {
+  const rejected = await submit({message:"invalid"});
+  assert.equal(rejected.status, 422);
+  assert.deepEqual(await rejected.json(), {error:"Invalid proposal", error_code:"invalid_request", retry:failure.retry});
+  const queue = await (await request("/api/jobs?after=6")).json();
+  assert.deepEqual(queue.items, [{id, status:"error", ...failure}]);
+  const history = await (await request("/api/history")).json();
+  assert.equal(history.items[0].canvas, parent);
+  const stream = await submit({message:"render"}, false);
+  const events = (await stream.text()).trim().split("\n").map(JSON.parse);
+  assert.equal(events[0].type, "stage");
+  assert.deepEqual(events.at(-1), {
+    type:"error", message:failure.error, error_code:failure.error_code, retry:failure.retry
+  });
+});
+
+test("upstream image interruption closes the partial response and leaves the proxy available", async () => {
+  const response = await request("/api/image?path=/image/interrupted.png");
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  assert.deepEqual(Buffer.from((await reader.read()).value), bytes);
+  streams.get("/image/interrupted.png").destroy();
+  await assert.rejects(reader.read(), {name:"TypeError"});
+  const preview = await request("/api/image?path=/image/preview.png&thumbnail=1");
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get("content-type"), "image/webp");
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), bytes);
+});
+
+test("cancelling an image download releases the renderer stream", async () => {
+  const response = await request("/api/image?path=/image/cancelled.png");
+  const reader = response.body.getReader();
+  assert.deepEqual(Buffer.from((await reader.read()).value), bytes);
+  const closed = once(streams.get("/image/cancelled.png"), "close", {signal:AbortSignal.timeout(3000)});
+  await reader.cancel();
+  await closed;
+  assert.equal((await (await request("/api/health")).json()).backend, "ok");
+});

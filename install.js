@@ -1,16 +1,14 @@
 const weights = require("./backend/weights.json")
 const modelDir = "edit-runtime/ComfyUI/models"
 
-// Retire only the files downloaded by the previous installer. Existing
-// ComfyUI checkouts can also contain the user's own nodes and weights.
-const retiredWeights = [
-  "comfy/models/diffusion_models/ideogram4_fp8_scaled.safetensors",
-  "comfy/models/diffusion_models/ideogram4_unconditional_fp8_scaled.safetensors",
-  "comfy/models/text_encoders/qwen3vl_8b_fp8_scaled.safetensors",
-  "app/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-  "app/models/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
-  "app/models/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf"
-]
+// Move invalid managed downloads out of the way before Pinokio checks exists().
+const verify = (options = "") => ({
+  method: "shell.run",
+  params: {
+    path: "edit-runtime", venv: "env",
+    message: "python ../backend/verify_weights.py {{gpu === 'nvidia' ? 'nvidia' : 'bf16'}}" + options
+  }
+})
 
 const downloads = Object.entries(weights).map(([key, file]) => {
   const hardware = key.startsWith("nvidia_") ? "gpu === 'nvidia' && " :
@@ -40,9 +38,9 @@ module.exports = {
     method: "shell.run",
     params: { message: "git clone --depth 1 --branch v0.48.0 https://github.com/Comfy-Org/ComfyUI.git edit-runtime/ComfyUI" }
   }, {
-    when: "{{!exists('edit-runtime/env/pyvenv.cfg')}}",
+    when: "{{!exists('edit-runtime/env/pyvenv.cfg') || !exists(platform === 'win32' ? 'edit-runtime/env/Scripts/python.exe' : 'edit-runtime/env/bin/python')}}",
     method: "shell.run",
-    params: { path: "edit-runtime", message: "uv venv --python 3.12 env" }
+    params: { path: "edit-runtime", message: "uv venv --python 3.12 --allow-existing env" }
   }, {
     when: "{{gpu === 'nvidia'}}",
     method: "shell.run",
@@ -63,9 +61,5 @@ module.exports = {
       path: "edit-runtime", venv: "env",
       message: "uv pip install --python env -r ComfyUI/requirements.txt transformers==5.27.0"
     }
-  }, ...downloads, ...retiredWeights.map(path => ({
-    when: "{{exists('" + path + "')}}",
-    method: "fs.rm",
-    params: { path }
-  }))]
+  }, verify(" --prepare"), ...downloads, verify()]
 }

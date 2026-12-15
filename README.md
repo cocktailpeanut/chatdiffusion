@@ -1,16 +1,40 @@
 # ChatDiffusion
 
-ChatDiffusion lets you chat, brainstorm, discuss pictures and create or edit images in one local conversation. Qwen3-VL writes the replies and reads images. Ideogram 4.6 Dev renders them. Both use the same installed encoder.
+ChatDiffusion lets you chat, brainstorm, discuss pictures and create or edit images in one local conversation. Qwen3-VL reads images and writes replies. Ideogram 4.6 Dev renders them. The standard installation shares one encoder across both tasks.
 
 ## Install and start
 
 Open the project in Pinokio, click **Install**, then **Start** and **Open Web UI**. Use **Update** on an existing installation. Pinokio assigns the web address at launch.
+
+Installation checks the structure and length of the managed Safetensors files and verifies Real-ESRGAN by SHA-256. If a download was interrupted, run **Install** again. It keeps an invalid file beside the original path with an `.invalid-…` suffix before fetching a replacement. Structural checks cannot detect all changes to tensor data. The app runs locally after installation.
 
 ChatDiffusion starts in dark mode. The theme button in the upper right switches between light and dark. Your browser remembers the choice for that web address.
 
 On NVIDIA, the installer downloads about 13.65 GB of weights for the quantized diffusion model and Qwen3-VL encoder, the Magic Prompt adapter and the VAE. Weights go in `edit-runtime/ComfyUI/models`. The runtime scales its GPU memory budget with available VRAM and offloads weights to system memory. The 8 GB profile allows up to 5 GiB of PyTorch allocations. Text generation and editing have been tested on a 20 GB RTX A4500. Performance on a physical 8 GB card is unverified.
 
 Other devices use the BF16 weights and require considerably more memory. For that installation, accept the model terms on Hugging Face and sign in with `hf auth login` before installing. The BF16 path has not been hardware-tested here. [Official BF16 weights](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy)
+
+## Choose response effort
+
+The selector beside the composer starts on **Auto**. It applies to new requests in this tab. The separate **Response type** menu still controls whether to chat, generate or edit.
+
+| Effort | Text replies | Image generation and edits |
+| --- | --- | --- |
+| Fast | Asks the installed Qwen3-VL Instruct model for concise replies | 6 Euler steps for previews. LoRAs, selections, expansions and style transfers keep 12 steps. |
+| Auto | Uses the installed Instruct model | 12 Euler steps |
+| Thinking | Uses the optional Qwen3-VL 8B Thinking model for discussion, critique and planning | The same 12 steps as Auto |
+
+All three use Instruct for intent, reference selection and suggested actions. Try asking for an edit proposal before approving it. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Upscaling has its own model.
+
+Choosing **Thinking** checks local files first. **Download** fetches about 5.76 GB from [mlx-community/Qwen3-VL-8B-Thinking-4bit](https://huggingface.co/mlx-community/Qwen3-VL-8B-Thinking-4bit/tree/e68aa09bc7df2d41ba8f96e4f12118097b61d19a). Closing the dialog before confirming leaves the previous effort selected. You can close it during a download and keep working. Open **Image settings → Manage Thinking** to check progress, pause, resume or remove the files. After closing the dialog, select Thinking again when the download finishes. Removal waits until no requests or downloads are using the files.
+
+The two files are verified by SHA-256 and kept in `edit-runtime/ComfyUI/models/chatdiffusion/thinking`. Inference runs locally. The download size understates memory use. Comfy expands the 4-bit weights in memory and uses INT8 for language projections on supported NVIDIA GPUs. Other devices use the expanded weights, which can require over 17 GB of memory in addition to the installed encoder. Thinking can be slow, especially with CPU offload. Only the final answer is shown or saved. If the model reaches its limit without finishing, try a shorter request or Auto.
+
+### Experimental Apple Silicon renderer
+
+On an Apple Silicon Mac with macOS 14 or newer and the BF16 weights installed, stop the app and select **Install MLX (experimental)** in Pinokio. This optional installer puts [mflux](https://github.com/felix-ab/mflux/tree/9bd12ded5edc438676453c09a48f152ed20a82b1) and MLX in `edit-runtime/mlx-env`. It reuses the existing image weights. Restart and choose **Image settings → Renderer → MLX (experimental)**. Standard stays the default.
+
+MLX runs the diffusion steps with 4-bit linear layers. The normal pipeline handles Qwen, the VAE and compositing. LoRAs, selections and expansions use Standard. Check the image details for the renderer and step count. MLX and Standard can produce different pictures with the same seed. If MLX fails or produces artifacts, choose Standard and retry. The standalone Mac benchmark showed variable render times and sometimes a checkerboard border. The integrated renderer still needs testing on Apple hardware.
 
 ## Start a conversation
 
@@ -22,7 +46,13 @@ Choose **New chat** and type in the message box. ChatDiffusion automatically dec
 4. “What would you improve about this image?”
 5. “Yeah, do that.”
 
-Replies appear as Qwen writes them. **Copy** copies the reply. When offered, **Generate image** or **Apply changes** uses the proposal above it. The local model has no live web search.
+Replies appear as Qwen writes them. **Copy** copies the reply. The local model has no live web search.
+
+**Generate image** and **Apply changes** use the saved proposal and its references. For a possible proposal, Qwen reads the finished reply and returns one digit to check for a usable prompt or a concrete set of compatible edits. An open question, competing alternatives or advice to leave the picture alone should get no button. This check can make mistakes. You can always describe what to do next in the chat.
+
+After a follow-up like “Why would that help?”, expand **View proposed edit** or **View image prompt** to see exactly what the button will use. If ChatDiffusion asks which picture you mean, click a thumbnail to apply the pending request to that image. You can also type its number.
+
+In **Auto**, the same Qwen encoder reads the latest message and up to four recent exchanges, then emits one digit to decide what to do. It can request a closer look at images, write a reply, prepare a prompt, accept a proposal, generate or edit. It can misread an ambiguous request. Use **Text only** when you want to be sure the conversation stays in words.
 
 For an occasional override, open the sliders button and choose **Image settings → Response type**. **Text only** requests a written reply, **New image** starts a fresh composition, and **Edit** changes an image. The choice applies to one message. Once it’s queued, the next message uses **Auto** again.
 
@@ -33,6 +63,8 @@ For an occasional override, open the sliders button and choose **Image settings 
 - With new attachments, use the numbers on the thumbnails. If numbering starts at 2, the current image is 1.
 - Drop files into Chat or use the plus button. If a file fails to upload, retry its thumbnail to keep the numbering, or remove it and check the numbers before sending.
 - Without new attachments, count images from the start of the current branch, including uploads and generated results. Say “second upload” or “last generated image” to count just that kind. Text replies do not count.
+- When you discuss an older picture, a follow-up like “Which edit would you choose?” keeps that picture as the subject. **Apply changes** uses the recommendation’s saved images. You can name another picture or attach a new one to redirect the request.
+- Put exact lettering in quotes. In `Add the title "Images 1 and 2" to image 2`, the app resolves only the reference outside the quotes. Check the rendered result for spelling.
 - If the destination is unclear, select a thumbnail or reply with its number. To pin the canvas yourself, click the image and use its editor.
 - Click the dimensions or **Details** below a result to inspect the render settings, source images and resolved prompt. The renderer numbers its own inputs starting at 1 with the edit canvas first. These numbers can differ from your original message.
 
@@ -48,9 +80,13 @@ For an explicit whole-scene art style transfer with at least three selected inpu
 - To revise your own prompt, hover over it and click the branch icon. On touchscreens the icon appears beside the message. The new chat opens with the prompt and its attachments ready to edit. Send when ready.
 - Use **Branched from** to return to the source message, or reopen either chat in the sidebar. Branching saves a link in local history without running the model or copying image files. Keep the source files with your history.
 
-**Performance.** The first message loads Qwen. Its worker stays available for five minutes of inactivity between text turns. A render can reuse the loaded encoder and releases the process afterward to free GPU memory. The next message loads it again. Text and image requests share the same local queue.
+**Performance.** Text and image requests share one local queue. The first request loads the runtime. A chat worker stays available for five minutes of inactivity and can hand the encoder to a render. After rendering, the worker unloads the models and keeps the runtime available for 90 seconds. It can reuse the last deterministic Low description for an identical prompt and resolution. Edits and sampled descriptions always run their own preparation.
 
 **Recovery.** Unsent instructions, references and selections stay in this tab until you reload or close it. For failed jobs, **Details** shows the error and **Edit request** copies the prompt into Chat. **Retry** is available when the tab still has the original request and its parent is usable. The tab keeps up to 40 requests for retry, excluding variation batches. After a memory error, a smaller retry may be available with its exact dimensions.
+
+You can queue another text message while a turn is running. If you attach more images, the composer waits for the previous turn to finish so it can assign the correct image numbers. At startup the backend removes unsent browser uploads older than seven days. Submitted files, ordinary API uploads and files from older releases are kept.
+
+**Diagnostics.** Find the job ID in `/api/jobs` and look for it in the Pinokio start log. Each completed or failed job writes a JSON summary with the decision, action, stage timings in milliseconds and any error code. The summary omits message text and filenames. Other runtime output can include local paths or exception details, so check it before sharing. If the worker stops reporting progress for 15 minutes, the backend stops it and starts a new worker for the next request. Set `CHATDIFFUSION_WORKER_TIMEOUT` in seconds to adjust the inactivity limit for slower hardware.
 
 ## Creative freedom
 
@@ -116,8 +152,12 @@ Choose **Upscale 2×** under a result to start immediately. The adjacent arrow o
 
 Use the origin shown in **Open Web UI**. The examples use `http://127.0.0.1:8123` as a placeholder. Chat, generation and edit requests return newline-delimited JSON. Read through the final `done` or `error` event. Image results include `image_id`, `image_url`, `width` and `height`. Diffusion renders also include `seed`.
 
+Set `effort` to `fast`, `auto` (default) or `thinking` on a chat or render request. Set `renderer` to `comfy` (default) or `mlx` when `/api/health` reports `backend_features.mlx`. Check the completed job's `engine`, `steps` and `renderer` for what ran. A chat request that needs a missing Thinking model returns HTTP 409. Submitting a job never starts a download.
+
 | Method | Path | Request or response |
 | --- | --- | --- |
+| GET | `/api/models/thinking` | Returns `state` (missing, paused, downloading, ready or error), `received` and `total` bytes, `in_use` and any `error`. Verification is included in downloading. |
+| POST | `/api/models/thinking` | After user confirmation send a JSON object with `action` set to `download`, `pause` or `remove`. Download resumes a partial transfer. Poll GET until ready. |
 | POST | `/api/chat` | Send `message`, optional `parent` turn ID, `mode` (`auto`, `chat`, `generate` or `edit`) and uploaded `reference_image_ids`. Optional `width`, `height`, `edit_size`, `seed` and `lora` configure renders. In `edit` mode, `image_id` pins a specific source. |
 | POST | `/api/branch` | Send a completed turn ID as `source`. The default `side` of `assistant` includes the reply. Use `user` to start before that prompt and supply your revised message on the next request. Optional `origin` identifies the source chat for the return link. HTTP 201 returns a JSON `item` with `action: "branch"`. Use `item.id` as the next request’s `parent`. |
 | POST | `/api/generate` | Send `message` and optional `width`, `height`, `seed`, `layout` and `lora`. The default canvas is 1024 × 1024. |
@@ -130,13 +170,25 @@ Use the origin shown in **Open Web UI**. The examples use `http://127.0.0.1:8123
 | GET | `/api/history` | Returns turns in `items` with thread links in `meta.parent`. Text turns contain `reply`. Filter by `image_url` for the gallery. `meta.attachments` records the chat uploads. The numbers in `meta.render_prompt` refer to `init_image` followed by `reference_images` in render order. |
 | GET | `/api/image?path=/image/IMAGE_ID.png` | Returns the original PNG. Append `&thumbnail=1` to the result's `image_url` for a JPEG preview up to 560 pixels on its longest side. |
 | GET | `/api/health` | Check `backend`, `backend_engine`, and the `chat`, `text_to_image` and `native_edit` flags in `backend_features`. |
-| GET | `/api/jobs?after=0` | Returns job updates, a queue instance ID and a cursor. Use the returned cursor as `after` on the next poll. Start again at zero when the instance changes. |
+| GET | `/api/jobs?after=0` | Returns job updates, a queue instance ID and a cursor. Use the returned cursor as `after` on the next poll. Start again at zero when the instance changes. When `history_required` is true, merge `/api/history` before applying the returned jobs. |
 
-Each `text` event contains the full response so far in `text`. Replace the previous preview. The `done` event includes `id` and `action` (`chat`, `generate`, `edit` or `upscale`). Use that `id` as the next message's `parent`, including after a text reply. Chat results contain `reply` and may include `offer` or `choices` (an ordered array of PNG filenames). To select a choice, send its one-based number as a message to that turn in auto mode.
+Each `text` event contains the full response so far in `text`. Replace the previous preview. The `done` event includes `id` and `action` (`chat`, `generate`, `edit` or `upscale`). Use that `id` as the next message's `parent`, including after a text reply.
+
+Completed chat turns include `reply` and a `suggested_actions` array in the stream, jobs and history. It can be empty. An `edit` or `generate` action includes the saved `instruction`. Each `select_image` action includes an `image_id` without the PNG suffix. The existing `offer` and `choices` fields remain available.
+
+To select a thumbnail, send `{"message":"Image 2","parent":"TURN_ID","mode":"auto","choice_id":"0123456789ab"}` to `/api/chat` without other images. Use an ID from that parent’s `select_image` actions. The ID determines the selection. To select by number instead, send the one-based number as the message and omit `choice_id`.
+
+To accept a saved proposal directly, send `{"message":"Apply changes","parent":"TURN_ID","mode":"edit","accept_offer":true}` to `/api/chat`. Match `mode` to the parent’s `offer` (`edit` or `generate`) and omit image IDs. The saved proposal supplies the instructions and images. To change the plan, send the new instructions as an ordinary message.
+
+Completed turns expose `canvas`, the active image ID or `null`. Wait while `canvas_pending` is true before numbering new attachments. A chat turn’s `decision` records how the request was interpreted. Its `action` records what the app actually did, including a text clarification if it could not identify the requested image.
+
+Failed jobs and streamed errors may include `error_code` (`invalid_request`, `reference_limit`, `memory_budget`, `out_of_memory`, `worker_exit`, `worker_timeout` or `inference_failed`). When `retry` is present, display its `width` and `height` and merge `retry.changes` into the original request if the user opts in. Memory availability can change between attempts. Only uploads sent to `/api/upload?draft=1` opt in to expiry.
 
 `/api/chat`, `/api/generate` and `/api/regenerate` accept `creative_freedom` as `low` (default), `medium` or `high`. The field appears on eligible completed images and in history. Regenerations keep the same `meta.parent` and record `meta.regenerated_from`. When the original prompt started a chat, `meta.variant_root` links the alternative back to the original root.
 
 To submit without holding a connection open, send the header `Prefer: respond-async` on a chat, generation, regeneration, upscale, expand or edit request. HTTP 202 returns `job_id` and the queued `item`. Poll `/api/jobs` for the current `reply` and status. Use the queued ID as `parent` for a follow-up. Wait for completion before regenerating.
+
+The live queue retains every queued or running request and the 128 most recent finished entries, including failures and branch links. Older successful turns remain in `/api/history`. When a polling cursor expires, the response includes all retained jobs and sets `history_required` to true. A job missing from both history and the refreshed queue has no recoverable result.
 
 On `/api/edit`, set `edit_size` to `original` (default), `standard`, `source` or `small`. The job and saved history include the actual dimensions. You can also supply a structured `instruction_caption` as the message. Both render routes accept a `lora` filename from `backend_features.loras` in the health response.
 
@@ -269,3 +321,26 @@ curl -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","count":2}' 
 curl http://127.0.0.1:8123/api/jobs
 curl --data-binary @reference.png http://127.0.0.1:8123/api/upload
 ```
+
+## Checking changes locally
+
+From the project root, activate the Python environment in `edit-runtime/env` and run the offline tests. The HTTP tests use temporary loopback ports.
+
+```sh
+python -B -m unittest discover -s backend -p "test*.py"
+npm --prefix app test
+```
+
+Three optional checks use the installed weights. Run them separately to leave the GPU available for each one. They use synthetic conversations and a temporary output folder.
+
+```powershell
+$env:CHATDIFFUSION_LIVE = "1"
+python -B backend/test_live_routing.py
+python -B backend/test_reply_actions.py
+Remove-Item Env:CHATDIFFUSION_LIVE
+$env:CHATDIFFUSION_RENDER = "1"
+python -B backend/test_library.py LiveConversationTests
+Remove-Item Env:CHATDIFFUSION_RENDER
+```
+
+The first check measures Auto decisions with the local encoder. The second checks which completed replies should offer buttons and reports the warm median time. The third asks for ideas, writes a prompt for one idea, renders it, asks for a critique and explanation, then applies the saved edit. It checks the selected prompt, image IDs and output files. Visual quality still needs human review.

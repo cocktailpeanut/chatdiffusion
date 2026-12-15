@@ -1,5 +1,4 @@
 """Post-generation actions for saved images. All outputs use new library IDs."""
-import hashlib
 import json
 import math
 import secrets
@@ -20,6 +19,10 @@ UPSCALE_STAGES = [{"id": "loading_model", "label": "Loading Real-ESRGAN"},
 SIDES = ("left", "top", "right", "bottom")
 
 
+def upscale_ready():
+    return engine46.weight_ready(MODEL, WEIGHT["sha256"])
+
+
 def upscale_size(size, factor):
     if type(factor) is not int or factor not in (2, 4):
         raise ValueError("Choose 2× or 4×.")
@@ -35,40 +38,50 @@ def upscale(request, phase, progress):
     import torch
     from spandrel import ModelLoader
 
-    if not MODEL.is_file() or hashlib.sha256(MODEL.read_bytes()).hexdigest() != WEIGHT["sha256"]:
+    if not upscale_ready():
         raise ValueError("Missing or invalid Real-ESRGAN weights. Run Install in Pinokio.")
     device = torch.device("cuda" if torch.cuda.is_available() else
                           "mps" if torch.backends.mps.is_available() else "cpu")
     state = torch.load(MODEL, map_location="cpu", weights_only=True)
     model = ModelLoader().load_from_state_dict(state).eval().to(device)
-    factor = request["factor"]
     with Image.open(request["reference"]) as image:
-        size = upscale_size(image.size, factor)
         source = image.convert("RGB")
-    result = Image.new("RGB", size)
+
+    def render(crop):
+        tensor = torch.from_numpy(np.array(crop)).movedim(-1, 0).float().div_(255).unsqueeze(0)
+        out = model(tensor.to(device))[0].movedim(0, -1).clamp_(0, 1)
+        return Image.fromarray(out.mul_(255).round_().byte().cpu().numpy())
+
     phase("upscale")
-    # The discarded border supplies context to all 32 convolution layers.
-    tile, border = 256, 40
-    total = math.ceil(source.width / tile) * math.ceil(source.height / tile)
-    done = 0
     with torch.inference_mode():
-        for y in range(0, source.height, tile):
-            for x in range(0, source.width, tile):
-                x0, y0 = max(0, x-border), max(0, y-border)
-                x1, y1 = min(x+tile, source.width), min(y+tile, source.height)
-                crop = source.crop((x0, y0, min(x1+border, source.width), min(y1+border, source.height)))
-                tensor = torch.from_numpy(np.array(crop)).movedim(-1, 0).float().div_(255).unsqueeze(0)
-                out = model(tensor.to(device))[0].movedim(0, -1).clamp_(0, 1)
-                patch = Image.fromarray(out.mul_(255).round_().byte().cpu().numpy())
-                if factor == 2:
-                    patch = patch.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
-                patch = patch.crop(((x-x0)*factor, (y-y0)*factor, (x1-x0)*factor, (y1-y0)*factor))
-                result.paste(patch, (x*factor, y*factor))
-                done += 1
-                progress(done, total)
+        result = upscale_tiles(source, request["factor"], render, progress)
     phase("save")
     result.save(request["output"])
     return {"model": WEIGHT["name"]}
+
+
+def upscale_tiles(source, factor, render, progress):
+    result = Image.new("RGB", upscale_size(source.size, factor))
+    # The network always renders 4×. Smaller input tiles also reduce peak
+    # working memory when the user chooses a 2× output.
+    tile = 128 if factor == 2 else 256
+    # The discarded border supplies context to all 32 convolution layers.
+    border = 40
+    total = math.ceil(source.width / tile) * math.ceil(source.height / tile)
+    done = 0
+    for y in range(0, source.height, tile):
+        for x in range(0, source.width, tile):
+            x0, y0 = max(0, x-border), max(0, y-border)
+            x1, y1 = min(x+tile, source.width), min(y+tile, source.height)
+            crop = source.crop((x0, y0, min(x1+border, source.width), min(y1+border, source.height)))
+            patch = render(crop)
+            if factor == 2:
+                patch = patch.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
+            patch = patch.crop(((x-x0)*factor, (y-y0)*factor, (x1-x0)*factor, (y1-y0)*factor))
+            result.paste(patch, (x*factor, y*factor))
+            done += 1
+            progress(done, total)
+    return result
 
 
 def expanded_size(size, margins):
@@ -228,8 +241,8 @@ def requests_for(directory, route, body):
     if route == "/upscale":
         factor = body.get("factor")
         w, h = upscale_size(size, factor)
-        if not MODEL.is_file():
-            raise ValueError("Install the Real-ESRGAN weights in Pinokio to enable Upscale.")
+        if not upscale_ready():
+            raise ValueError("Missing or invalid Real-ESRGAN weights. Run Install in Pinokio.")
         meta["message"] = f"Upscale {factor}×"
         return [dict(settings, action="upscale", edit_method="upscale", stages=UPSCALE_STAGES,
                      width=w, height=h, factor=factor)]

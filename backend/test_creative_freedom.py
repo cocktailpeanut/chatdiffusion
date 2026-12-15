@@ -41,6 +41,12 @@ class FreedomTests(unittest.TestCase):
         self.assertIsNone(freedom.selected_idea("7", history))
         self.assertIsNone(freedom.selected_idea("1", []))
 
+    def test_quoted_idea_titles_and_list_items_stay_literal(self):
+        history = [["user", "Suggest titles"], ["assistant", '1. "Day One"\n2. "Images 1 and 2"']]
+        selected = freedom.selected_idea('Render the second idea with "image 7" below.', history)
+        self.assertIn('"Images 1 and 2"', selected)
+        self.assertNotIn("Day One", selected)
+
     def test_direct_protects_literal_text(self):
         ask = Mock(return_value="SCENE|A red sign\nBACKGROUND|Cream\nOBJECT|Small clock\n"
                                 "LETTERING|OPEN|At the top\nLETTERING|Extra|Above it")

@@ -73,15 +73,15 @@ class ImageActionsTests(unittest.TestCase):
                 actions.upscale_size(huge, 4)
 
     def test_upscale_uses_original_file_and_no_diffusion_seed(self):
-        with patch.object(actions, "MODEL", self.file):
+        with patch.object(actions, "upscale_ready", return_value=True):
             job, = self.request("/upscale", factor=4, width=33, seed=999)
             self.assertEqual(job["action"], "upscale")
             self.assertEqual(job["init_image"], self.file.name)
             self.assertEqual(job["meta"]["parent"], self.id)
             self.assertEqual(job["width"], 1612)
             self.assertNotIn("seed", job)
-        with patch.object(actions, "MODEL", self.root / "missing"):
-            with self.assertRaisesRegex(ValueError, "Real-ESRGAN"):
+        for model in (self.root / "missing", self.file):
+            with patch.object(actions, "MODEL", model), self.assertRaisesRegex(ValueError, "Real-ESRGAN"):
                 self.request("/upscale", factor=2)
 
     def test_expand_exact_margin_crop_on_off_grid_result(self):
@@ -173,7 +173,7 @@ class ImageActionsTests(unittest.TestCase):
         for job in [expanded, replay, *self.request("/variations", parent=branch)]:
             self.assertEqual(job["meta"]["parent"], branch)
             self.assertNotIn("variant_root", job["meta"])
-        with patch.object(actions, "MODEL", self.file):
+        with patch.object(actions, "upscale_ready", return_value=True):
             copy, = self.request("/upscale", factor=2, parent=branch)
         self.assertEqual(copy["meta"]["parent"], self.id)
         self.assertIsNone(self.request("/variations")[0]["meta"]["parent"])

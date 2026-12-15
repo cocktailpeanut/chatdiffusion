@@ -8,6 +8,10 @@ function imageFileControls(id, onSize) {
   return files;
 }
 
+function retrySizeLabel({width, height}) {
+  return "Retry at " + width + " × " + height + " px";
+}
+
 function bindResultMenu(trigger, menu, populate) {
   menu.popover = "auto";
   trigger.popoverTargetElement = menu;
@@ -68,10 +72,15 @@ function createResolutions() {
     link.click();
     link.remove();
   }
-  function failed(id, message) {
+  function failed(id, message, retry, save) {
     const text = "Couldn’t upscale. " + message;
-    if (dialog.open && editTarget?.source === id) editor.showError(text);
-    else notice(text);
+    const source = galleryItems.get(id);
+    const factor = retry?.changes?.factor;
+    if (dialog.open && editTarget?.source === id) {
+      editor.showError(text + (factor ? " Try " + factor + "× from Image sizes." : ""));
+    } else if (source && factor) {
+      notice(text, retrySizeLabel(retry), () => request(source, factor, save));
+    } else notice(text);
   }
   // Reconstruct from saved jobs, including histories returned newest first.
   function update(item) {
@@ -97,8 +106,8 @@ function createResolutions() {
           });
         }
       } else if (item.status === "error") {
-        downloads.delete(k);
-        failed(id, item.error || "Try again.");
+        const save = downloads.delete(k);
+        failed(id, item.error || "Try again.", item.retry, save);
       }
     }
     if (!previous || previous.status !== item.status || previous.id !== item.id ||
@@ -224,32 +233,7 @@ function rememberRequest(item, route, payload) {
   if (retryRequests.size > 40) retryRequests.delete(retryRequests.keys().next().value);
 }
 
-function smallerRetry(item, route, request) {
-  const {width, height} = item;
-  if (!width || !height || request.selection) return;
-  if (route === "upscale" && request.factor === 4) {
-    return [width / 2, height / 2, {factor: 2}];
-  }
-  if (route === "chat" && item.action === "generate") {
-    const aspect = Object.values(ASPECTS).find(([w, h]) => w * height === h * width);
-    if (!aspect) return;
-    const [w, h] = aspect.map(edge => edge * SIZE_SCALES.Small);
-    if (w < width) return [w, h, {width: w, height: h}];
-  }
-  if (item.edit_method === "edit" && request.edit_size !== "small") {
-    const source = request.edit_size === "original" ? item : galleryItems.get(item.init_image?.slice(0, -4));
-    if (!source?.width || !source.height) return;
-    // Match engine46.canvas_size("small"), including round-to-even at half steps.
-    const scale = Math.min(Math.sqrt(512 ** 2 / (source.width * source.height)), 1536 / Math.max(source.width, source.height));
-    const [w, h] = [source.width, source.height].map(edge => {
-      const units = edge * scale / 32;
-      return Math.max(256, (units % 2 === 0.5 ? Math.floor(units) : Math.round(units)) * 32);
-    });
-    if (w * h < width * height) return [w, h, {edit_size: "small"}];
-  }
-}
-
-function appendRecoveryActions(content, item, memory) {
+function appendRecoveryActions(content, item) {
   const row = el("div", "reply-actions");
   const saved = retryRequests.get(item.id);
   if (saved && galleryItems.get(item.meta?.parent)?.status !== "error") {
@@ -281,8 +265,8 @@ function appendRecoveryActions(content, item, memory) {
       };
       row.append(button);
     }
-    const smaller = memory && smallerRetry(item, route, request);
-    if (smaller) retry("Retry at " + smaller[0] + " × " + smaller[1] + " px", smaller[2]);
+    const smaller = item.retry;
+    if (smaller) retry(retrySizeLabel(smaller), smaller.changes);
     retry("Retry");
   }
   if (savedPrompt(item)) {

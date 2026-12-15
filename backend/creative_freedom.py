@@ -3,19 +3,20 @@
 import json
 import re
 
+import image_references as refs
+
 LEVELS = ("low", "medium", "high")
 DEFAULT = "low"
 
 
 def selected_idea(message, history):
     """Avoid sending all the competing concepts to Qwen for an unambiguous list selection."""
-    pick = re.fullmatch(r"(?:(?:render|generate|draw|make)\s+)?(?:(?:option|idea)\s+)?#?(\d+)[.!]?",
-                        message.strip(), re.I)
-    if not pick or len(history) < 2:
+    pick = refs.idea_number(message, history)
+    if not pick:
         return None
     reply = history[-1][1]
-    headings = list(re.finditer(r"(?m)^[ \t]*(\d+)[.)][ \t]+", reply))
-    matches = [i for i, h in enumerate(headings) if h[1] == pick[1]]
+    headings = list(refs.IDEAS.finditer(refs.instructions(reply)))
+    matches = [i for i, h in enumerate(headings) if int(h[1]) == pick]
     if len(headings) < 2 or len(matches) != 1:
         return None
     index = matches[0]

@@ -2,20 +2,25 @@
 
 import json
 import math
+import os
+import platform
 import sys
-from pathlib import Path
+import traceback
 import creative_freedom
+from job_errors import InferenceError, failure_code
 from render_process import CORE, PROJECT, PYTHON, InferenceSession
+from verify_weights import WEIGHTS, weight_ready
 
 
 MODELS = CORE / "models"
 USER_LORAS = PROJECT / "app" / "models" / "loras"
-WEIGHTS = json.loads(Path(__file__).with_name("weights.json").read_text(encoding="utf-8"))
 MAGIC_PROMPT = WEIGHTS["magic_prompt"]["name"]
 VAE = WEIGHTS["vae"]["name"]
 PRESET = "V4_6_TURBO_12"
 EDIT_SIZES = ("auto", "source", "small", "standard", "original")
 MAX_REFERENCES = 50  # The installed Magic Prompt node has 50 ordered image inputs.
+LOW_MEMORY_BUDGET = 5 * 1024 ** 3
+SMALL_AREA = 512 ** 2
 
 
 def available_loras():
@@ -52,34 +57,44 @@ def render_stages(prompt, editing, freedom=creative_freedom.DEFAULT):
 
 def weight_names():
     quantized = (WEIGHTS["nvidia_dit"], WEIGHTS["nvidia_encoder"])
-    profile = "nvidia" if all((MODELS / f["folder"] / f["name"]).is_file() for f in quantized) else "bf16"
+    profile = "nvidia" if all(weight_ready(MODELS / f["folder"] / f["name"]) for f in quantized) else "bf16"
     return WEIGHTS[profile + "_dit"]["name"], WEIGHTS[profile + "_encoder"]["name"]
+
+
+def mlx_available():
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return False
+    from mlx_sampler import MLX_PYTHON
+    return (MLX_PYTHON.is_file() and weight_names()[0] == WEIGHTS["bf16_dit"]["name"]
+            and any(MLX_PYTHON.parents[1].glob("lib/python*/site-packages/mflux/models/ideogram4_6/transformer.py")))
 
 
 def gpu_budget(free, total):
     gib = 1024 ** 3
     # Keep the tested 5 GiB working set on an 8 GiB GPU. A larger GPU can
     # keep the 6.4 GiB encoder resident for autoregressive prompt writing.
-    return min(12 * gib, max(5 * gib, total - 3 * gib), free - gib // 2)
+    return min(12 * gib, max(LOW_MEMORY_BUDGET, total - 3 * gib), free - gib // 2)
 
 
 def check_edit_tokens(sizes, budget, output_size=None):
     # Each input token covers 32x32 pixels. An output token covers 16x16.
     reference_tokens = sum(w * h // 1024 for w, h in sizes)
     if reference_tokens > 20480:
-        raise ValueError("These references exceed Ideogram's 20,480 image-token limit. Use a smaller canvas or fewer images.")
+        raise InferenceError("reference_limit", f"These references need {reference_tokens:,} image tokens. "
+                             "Ideogram supports 20,480. Use fewer or smaller inputs.")
     w, h = output_size or sizes[0]
     # A 2394x3000 original (2368x2976 on the grid) exhausted the 5 GiB
     # profile in the first diffusion step. Catch that load before Magic Prompt.
-    if budget is not None and budget <= 5 * 1024**3 and w * h // 256 + reference_tokens >= 34410:
-        raise ValueError("This canvas and its references reach a workload that ran out of memory "
-                         "on the 5 GiB GPU profile. Choose Standard or use smaller inputs.")
+    if budget is not None and budget <= LOW_MEMORY_BUDGET and w * h // 256 + reference_tokens >= 34410:
+        raise InferenceError("memory_budget", "This canvas and its references reach a workload that ran out of "
+                             "memory on the 5 GiB GPU profile. Choose Standard or use smaller inputs.")
 
 
 def available():
+    if not PYTHON.is_file() or not (CORE / "comfy_extras/nodes_ideogram4.py").is_file():
+        return False
     dit, encoder = weight_names()
-    return all(p.is_file() for p in (
-        PYTHON, CORE / "comfy_extras/nodes_ideogram4.py",
+    return all(weight_ready(p) for p in (
         MODELS / "diffusion_models" / dit, MODELS / "text_encoders" / encoder,
         MODELS / "vae" / VAE, MODELS / "loras" / MAGIC_PROMPT,
     ))
@@ -98,7 +113,7 @@ def canvas_size(w, h, size):
         if min(w, h) < 256 or max(w, h) > 8192 or w * h > 4096**2 or max(w, h) > 6 * min(w, h):
             raise ValueError(f"Original size {w} × {h} exceeds Ideogram's supported canvas. Choose Standard or Small.")
         return w, h
-    area = 512 ** 2 if size == "small" else 768 * 1024
+    area = SMALL_AREA if size == "small" else 768 * 1024
     scale = min(math.sqrt(area / (w * h)), 1536 / max(w, h))
     if size == "source":
         scale = min(1, scale)
@@ -113,12 +128,32 @@ def content_size(size):
     return tuple(max(96, round(edge * scale / 32) * 32) for edge in size)
 
 
+def render_grid(w, h):
+    return w // 32 * 32, h // 32 * 32
+
+
+def reference_plan(primary, extras, grid, *, compose=False, style=None, expansion=False):
+    """The renderer and retry planner must count exactly the same inputs."""
+    if expansion:
+        size = canvas_size(*primary.size, "source")
+    else:
+        size = canvas(primary) if compose or style is not None else grid
+    references = [(primary, size)]
+    references.extend((path, canvas(path)) for path in extras)
+    if style is not None:
+        references = [(path, size if i == style else content_size(size))
+                      for i, (path, size) in enumerate(references, 1)]
+    return references
+
+
 def generate(*, prompt, width, height, seed, output_path, on_progress, on_phase, init_image=None,
              reference_images=(), lora=None, history=None, selection=None, session=None, compose=False,
-             freedom=creative_freedom.DEFAULT, style_reference=None, expansion=None):
+             freedom=creative_freedom.DEFAULT, style_reference=None, expansion=None, steps=12,
+             effort="auto", backend="comfy"):
     request = dict(prompt=prompt, reference=init_image, extra_references=reference_images, history=history, output=output_path, lora=lora,
                    width=width, height=height, seed=seed, selection=selection, compose=compose,
-                   creative_freedom=freedom, style_reference=style_reference, expansion=expansion)
+                   creative_freedom=freedom, style_reference=style_reference, expansion=expansion,
+                   steps=steps, effort=effort, backend=backend, keep_alive=session is not None)
     return (session or InferenceSession()).request(request, on_progress=on_progress, on_phase=on_phase)
 
 
@@ -134,7 +169,7 @@ def configure():
         gib = 1024 ** 3
         budget = gpu_budget(free, total)
         if budget <= 0:
-            raise RuntimeError("Insufficient free GPU memory for Ideogram 4.6.")
+            raise InferenceError("out_of_memory", "Insufficient free GPU memory for Ideogram 4.6.")
         torch.cuda.set_per_process_memory_fraction(budget / total)
         args.reserve_vram = (free - budget) / gib + 1.375
         args.lowvram = True
@@ -164,11 +199,16 @@ def load_encoder():
                        "offload_device": torch.device("cpu")})
 
 
-def phase(key):
-    print(f"\nRENDER_PHASE {key}", flush=True)
+def planned_caption(state, prompt, width, height, write):
+    """One-entry, process-local cache for deterministic Low descriptions only."""
+    key = prompt, width, height
+    if state.get("brief_key") != key:
+        state["brief"] = write()
+        state["brief_key"] = key
+    return state["brief"]
 
 
-def render(request, budget, state):
+def render(request, budget, state, phase, progress):
     import gc
     import numpy as np
     import torch
@@ -183,6 +223,7 @@ def render(request, budget, state):
     from comfy_extras.nodes_ideogram4 import Ideogram46MagicPrompt, Ideogram46Snapback, Ideogram4Scheduler
 
     width, height = request["width"], request["height"]
+    steps = request.get("steps", 12)
     def load_reference(path, size, *, stretch=False):
         if isinstance(path, Image.Image):
             source = path
@@ -216,16 +257,9 @@ def render(request, budget, state):
             # reference can make Magic Prompt recreate the scene inside the crop.
             primary = scene.crop(crop)
             width, height = canvas_size(*primary.size, "standard")
-        width, height = width // 32 * 32, height // 32 * 32
-        if expansion:
-            reference_size = canvas_size(*scene.size, "source")
-        else:
-            reference_size = canvas(primary) if compose else (width, height)
-        references = [(primary, reference_size)]
-        references.extend((path, canvas(path)) for path in request.get("extra_references", ()))
-        if style is not None:
-            references = [(path, size if i == style else content_size(size))
-                          for i, (path, size) in enumerate(references, 1)]
+        width, height = render_grid(width, height)
+        references = reference_plan(primary, request.get("extra_references", ()), (width, height),
+                                    compose=compose, style=style, expansion=expansion)
         check_edit_tokens([size for _, size in references], budget, (width, height))
         images = {f"image{i}": load_reference(path, size, stretch=i == 1 and not compose and (selected or base_size != size))
                   for i, (path, size) in enumerate(references, 1)}
@@ -234,10 +268,6 @@ def render(request, budget, state):
         mm.unload_all_models()
         gc.collect()
         mm.soft_empty_cache()
-
-    def progress(step, total, *unused, **kwargs):
-        # tqdm can leave a partial stderr line in the worker's merged pipe.
-        print(f"\nRENDER_PROGRESS {int(step)} {int(total)}", flush=True)
 
     with torch.inference_mode():
         dit_name, _ = weight_names()
@@ -273,7 +303,8 @@ def render(request, budget, state):
             if not images and freedom == "low":
                 from conversation import decoder
                 phase("prepare_instruction")
-                prompt = creative_freedom.direct(decoder(encoder, request["seed"]), prompt, width, height, token_progress)
+                prompt = planned_caption(state, prompt, width, height,
+                    lambda: creative_freedom.direct(decoder(encoder, request["seed"]), prompt, width, height, token_progress))
             else:
                 phase("load_adapter")
                 _, writer = nodes.LoraLoader().load_lora(None, encoder, MAGIC_PROMPT, 0, 1)
@@ -303,25 +334,30 @@ def render(request, budget, state):
         if not images or compose:
             latent = EmptyFlux2LatentImage.execute(width=width, height=height, batch_size=1)[0]
         phase("load_diffusion")
-        model = nodes.UNETLoader().load_unet(dit_name, "default")[0]
-        if request.get("lora"):
-            from diffusion_lora import apply_adapter
-            path = available_loras().get(request["lora"])
-            if path is None:
-                raise ValueError("The selected diffusion LoRA is unavailable.")
-            model = apply_adapter(model, path)
-        guider = BasicGuider.execute(model, cond)[0]
-        sigmas = Ideogram4Scheduler.execute(steps=12, width=width, height=height,
+        sigmas = Ideogram4Scheduler.execute(steps=steps, width=width, height=height,
                                             mu=1.25, std=2.25, alpha=0.25)[0]
-        comfy.utils.set_progress_bar_enabled(False)
-        comfy.utils.set_progress_bar_global_hook(progress)
-        phase("sampling")
-        progress(0, 12)
-        sampled = SamplerCustomAdvanced.execute(
-            noise=RandomNoise.execute(noise_seed=request["seed"])[0], guider=guider,
-            sampler=KSamplerSelect.execute(sampler_name="euler")[0],
-            sigmas=sigmas, latent_image=latent)[0]
-        del model, guider
+        if request.get("backend") == "mlx":
+            import mlx_sampler
+            sampled = mlx_sampler.sample(MODELS / "diffusion_models" / dit_name, cond, latent,
+                                         request["seed"], sigmas, phase, progress)
+        else:
+            model = nodes.UNETLoader().load_unet(dit_name, "default")[0]
+            if request.get("lora"):
+                from diffusion_lora import apply_adapter
+                path = available_loras().get(request["lora"])
+                if path is None:
+                    raise ValueError("The selected diffusion LoRA is unavailable.")
+                model = apply_adapter(model, path)
+            guider = BasicGuider.execute(model, cond)[0]
+            comfy.utils.set_progress_bar_enabled(False)
+            comfy.utils.set_progress_bar_global_hook(progress)
+            phase("sampling")
+            progress(0, steps)
+            sampled = SamplerCustomAdvanced.execute(
+                noise=RandomNoise.execute(noise_seed=request["seed"])[0], guider=guider,
+                sampler=KSamplerSelect.execute(sampler_name="euler")[0],
+                sigmas=sigmas, latent_image=latent)[0]
+            del model, guider
         release()
         phase("decode")
         decoded = nodes.VAEDecode().decode(vae, sampled)[0]
@@ -344,34 +380,77 @@ def render(request, budget, state):
         return json.loads(prompt)
 
 
-def infer():
+def infer(output):
+    def send(*event):
+        print(json.dumps(event), file=output, flush=True)
+
+    def phase(key):
+        send("phase", key)
+
+    def progress(step, total, *unused, **kwargs):
+        send("progress", int(step), int(total))
+
     state = {}
-    for line in sys.stdin:
-        request = json.loads(line)
-        if request.get("operation") == "upscale":
-            import image_actions
-            result = image_actions.upscale(request, phase,
-                lambda step, total: print(f"\nRENDER_PROGRESS {step} {total}", flush=True))
-            print("\nINFERENCE_RESULT " + json.dumps(result), flush=True)
-            break
-        if "encoder" not in state:
-            budget = configure()
-        talk = request.get("operation") == "talk"
-        if talk:
+    configured = False
+    try:
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request.get("operation") != "talk" or request.get("effort") != "thinking":
+                state.pop("thinking", None)
+            if request.get("operation") == "upscale":
+                import image_actions
+                send("result", image_actions.upscale(request, phase, progress))
+                break
+            if not configured:
+                budget = configure()
+                configured = True
+            if request.get("operation") != "talk":
+                result = render(request, budget, state, phase, progress)
+                if not request.get("keep_alive"):
+                    send("result", result)
+                    break
+                import gc
+                import comfy.model_management as mm
+                import comfy.utils
+                comfy.utils.set_progress_bar_global_hook(None)
+                mm.unload_all_models()
+                gc.collect()
+                mm.soft_empty_cache()
+                send("result", result)
+                continue
             import torch
-            from conversation import respond
+            from conversation import decoder, respond
             with torch.inference_mode():
                 if "encoder" not in state:
                     phase("load_encoder")
                     state["encoder"] = load_encoder()
-                result = respond(state["encoder"], request, phase,
-                                 lambda text: print("\nCHAT_TEXT " + json.dumps(text), flush=True))
-        else:
-            result = render(request, budget, state)
-        print("\nINFERENCE_RESULT " + json.dumps(result), flush=True)
-        if not talk:
-            break
+
+                def deliberate(*args, **kwargs):
+                    import thinking
+                    if "thinking" not in state:
+                        import comfy.model_management as mm
+                        mm.unload_all_models()
+                        mm.soft_empty_cache()
+                        state["thinking"] = thinking.load()
+                    writer = decoder(state["thinking"], request["seed"], deliberate=True,
+                                     heartbeat=lambda count: progress(count, 0))
+                    return writer(*args, **kwargs)
+
+                result = respond(state["encoder"], request, phase, lambda text: send("text", text),
+                                 writer=deliberate if request.get("effort") == "thinking" else None)
+                send("result", result)
+    except Exception as exc:
+        send("error", failure_code(exc), str(exc) or type(exc).__name__)
+        traceback.print_exc()
+
+
+def main():
+    # Reserve a private copy of the protocol pipe. Library prints, native stdout
+    # writes and tracebacks go to the launcher's diagnostic stream instead.
+    with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as output:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        infer(output)
 
 
 if __name__ == "__main__":
-    infer()
+    main()
