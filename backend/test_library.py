@@ -66,6 +66,28 @@ class LibraryTests(LocalService):
         super().setUp()
         self.enterContext(patch.object(server.engine46, "available", return_value=True))
 
+    def test_renderer_is_opt_in_and_constrained_jobs_stay_on_standard(self):
+        with patch.object(server.engine46, "mlx_available", return_value=False):
+            self.http("/generate", dict(instruction="Train", renderer="mlx"), 400)
+            self.assertTrue(server.job_queue.empty())
+        base = self.upload() + ".png"
+        for options, expected, steps in [
+            ({}, "comfy", 6),
+            (dict(renderer="mlx"), "mlx", 6),
+            (dict(renderer="mlx", lora="adapter"), "comfy", 12),
+            (dict(renderer="mlx", selection={}, selection_bounds=[]), "comfy", 12),
+            (dict(renderer="mlx", expansion={"left": 32}), "comfy", 12),
+        ]:
+            with self.subTest(options=options), patch.object(server.engine46, "generate", return_value={}) as generate:
+                job = dict(id="a" * 12, status="running", init_image=base, reference_images=[],
+                           instruction="Train", width=320, height=320, seed=1, action="edit",
+                           edit_size="original", edit_method="edit",
+                           lora=None, selection=None, meta={}, effort="fast", requested_freedom="low")
+                job.update(options)
+                result = server.render_job(job, Mock(), Mock(), Mock())
+                self.assertEqual((result["renderer"], result["steps"]), (expected, steps))
+                self.assertEqual(generate.call_args.kwargs["backend"], expected)
+
     def test_optional_model_reservation_released_on_failure_and_success(self):
         with patch.object(server.optional_models, "thinking") as manager:
             self.http("/chat", dict(instruction="Hello", effort="guess"), 400)

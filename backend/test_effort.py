@@ -15,6 +15,7 @@ import engine46
 import mlx_sampler
 import optional_models as models
 import thinking
+import verify_mlx
 
 
 class Response(io.BytesIO):
@@ -109,6 +110,36 @@ class DownloadTests(unittest.TestCase):
 
 
 class EffortTests(unittest.TestCase):
+    def test_mlx_is_only_available_after_a_successful_check_with_current_dependencies(self):
+        env = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        python = env / "bin/python"
+        receipt = env / ".chatdiffusion-verified"
+        packages = env / "lib/python3.12/site-packages"
+        transformer = packages / "mflux/models/ideogram4_6/transformer.py"
+        for file in (python, transformer, packages / "mlx/core.test.so"):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        self.enterContext(patch.multiple(mlx_sampler, MLX_PYTHON=python, VERIFIED=receipt))
+        self.enterContext(patch.object(verify_mlx, "VERIFIED", receipt))
+        check = self.enterContext(patch.object(verify_mlx, "verify"))
+        self.enterContext(patch.object(engine46.platform, "machine", return_value="arm64"))
+        self.enterContext(patch.multiple(engine46.sys, platform="darwin", prefix=str(env)))
+        self.enterContext(patch.object(engine46, "weight_names", return_value=(engine46.WEIGHTS["bf16_dit"]["name"], "")))
+        ready = self.enterContext(patch.object(engine46, "available", return_value=True))
+        self.assertFalse(engine46.mlx_available())
+        verify_mlx.main()
+        self.assertTrue(engine46.mlx_available())
+        ready.return_value = False
+        self.assertFalse(engine46.mlx_available())
+        ready.return_value = True
+        receipt.write_text("outdated dependencies")
+        self.assertFalse(engine46.mlx_available())
+        verify_mlx.main()
+        check.side_effect = RuntimeError("Metal failed")
+        with self.assertRaisesRegex(RuntimeError, "Metal failed"):
+            verify_mlx.main()
+        self.assertFalse(engine46.mlx_available())
+
     def test_step_policy(self):
         self.assertEqual([effort.steps(level) for level in effort.LEVELS], [6, 12, 12])
         for args in (dict(lora="a"), dict(selection={}), dict(style=1), dict(expansion=True)):

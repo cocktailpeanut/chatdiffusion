@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from functools import partial
 from pathlib import Path
@@ -46,6 +47,17 @@ def respond(encoder, req, phase, stream, *, writer=None):
     return {"turns": len(encoder)}
 
 def render(req, budget, state, phase, progress):
+    if req.get("backend") == "mlx":
+        import subprocess
+        from pathlib import Path
+        scratch = Path(req["mlx_scratch"])
+        (scratch / "inputs.npz").write_bytes(b"test")
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        phase(str(scratch))
+        progress(child.pid, 0)
+        if req.get("crash"):
+            os._exit(23)
+        child.wait()
     phase("render")
     progress(1, 2)
     return {"turns": len(state["encoder"])}
@@ -97,6 +109,29 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNotNone(proc.poll())
         self.session.timeout = 15
         self.assertEqual(self.talk(), {"turns": 1})
+
+    @unittest.skipUnless(sys.platform == "darwin", "MLX uses a private process group on macOS")
+    def test_worker_failure_stops_sampler_and_removes_inputs(self):
+        self.talk()
+        for crash, code in [(False, "worker_timeout"), (True, "worker_exit")]:
+            with self.subTest(code=code):
+                self.session.timeout = 1
+                phase, progress = Mock(), Mock()
+                with self.assertRaises(InferenceError) as caught:
+                    self.session.request(dict(backend="mlx", crash=crash), on_phase=phase, on_progress=progress)
+                self.assertEqual(caught.exception.code, code)
+                self.assertFalse(Path(phase.call_args.args[0]).exists())
+                child = progress.call_args.args[0]
+                for _ in range(50):
+                    try:
+                        os.kill(child, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("The MLX sampler survived the worker")
+                self.session.timeout = 15
+                self.assertEqual(self.talk(), {"turns": 1})
 
     def test_progress_extends_timeout_for_a_slow_request(self):
         self.talk()

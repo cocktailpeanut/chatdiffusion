@@ -2,8 +2,10 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager, suppress
@@ -17,6 +19,16 @@ RUNTIME = PROJECT / "edit-runtime"
 CORE = RUNTIME / "ComfyUI"
 PYTHON = RUNTIME / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 WORKER = Path(__file__).with_name("engine46.py")
+
+
+def _kill_worker(proc):
+    if sys.platform == "darwin":
+        # The MLX sampler is a child of the worker. Killing only the worker
+        # would leave the sampler using Metal until its next progress write.
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:
+        proc.kill()
 
 
 def _timeout():
@@ -44,7 +56,7 @@ def _watchdog(proc, seconds):
         while not done.wait(max(0, deadline - time.monotonic())):
             if time.monotonic() >= deadline:
                 expired = True
-                proc.kill()
+                _kill_worker(proc)
                 return
 
     timer = threading.Thread(target=monitor, daemon=True)
@@ -74,7 +86,7 @@ class InferenceSession:
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _kill_worker(proc)
                 proc.wait()
 
     def request(self, request, *, on_phase, on_progress=None, on_text=None):
@@ -85,9 +97,16 @@ class InferenceSession:
             self.proc = subprocess.Popen(
                 [str(PYTHON), "-X", "faulthandler", "-u", str(WORKER)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                start_new_session=sys.platform == "darwin",
                 text=True, encoding="utf-8", errors="replace", env=env)
         proc = self.proc
+        scratch = None
         try:
+            if request.get("backend") == "mlx":
+                # The parent can still erase the conditioning data after a
+                # timeout kills both the worker and the Metal subprocess.
+                scratch = tempfile.TemporaryDirectory(prefix="chatdiffusion-mlx-")
+                request = dict(request, mlx_scratch=scratch.name)
             with _watchdog(proc, self.timeout) as heartbeat:
                 proc.stdin.write(json.dumps(request) + "\n")
                 proc.stdin.flush()
@@ -115,6 +134,9 @@ class InferenceSession:
                             print(line, file=sys.stderr, end="")
                             continue
                     heartbeat()
+                if scratch is not None and sys.platform == "darwin":
+                    # The worker may have crashed while its sampler was alive.
+                    _kill_worker(proc)
                 code = proc.wait()
                 detail = f"worker exit code {code}"
                 if os.name == "nt" and code & 0x80000000:
@@ -124,6 +146,8 @@ class InferenceSession:
             self.close()
             raise
         finally:
+            if scratch is not None:
+                scratch.cleanup()
             # Only queue-owned renders perform the explicit warm-worker cleanup.
             if request.get("operation") != "talk" and not request.get("keep_alive"):
                 self.close()

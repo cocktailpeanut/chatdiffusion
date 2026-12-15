@@ -34,7 +34,18 @@ The two files are verified by SHA-256 and kept in `edit-runtime/ComfyUI/models/c
 
 On an Apple Silicon Mac with macOS 14 or newer and the BF16 weights installed, stop the app and select **Install MLX (experimental)** in Pinokio. This optional installer puts [mflux](https://github.com/felix-ab/mflux/tree/9bd12ded5edc438676453c09a48f152ed20a82b1) and MLX in `edit-runtime/mlx-env`. It reuses the existing image weights. Restart and choose **Image settings → Renderer → MLX (experimental)**. Standard stays the default.
 
-MLX runs the diffusion steps with 4-bit linear layers. The normal pipeline handles Qwen, the VAE and compositing. LoRAs, selections and expansions use Standard. Check the image details for the renderer and step count. MLX and Standard can produce different pictures with the same seed. If MLX fails or produces artifacts, choose Standard and retry. The standalone Mac benchmark showed variable render times and sometimes a checkerboard border. The integrated renderer still needs testing on Apple hardware.
+The installer checks Metal and samples a tiny test model with zero, one and two references. If the MLX option is missing after an update, check the BF16 installation and rerun **Install MLX (experimental)**. The check runs locally and needs no additional image weights.
+
+MLX runs the diffusion steps with 4-bit linear layers. The normal pipeline handles Qwen, the VAE and compositing. LoRAs, selections and expansions use Standard. Check the image details for the renderer and step count. MLX and Standard can produce different pictures with the same seed. If MLX fails or produces artifacts, choose Standard and retry.
+
+On a 64 GB M1 Max running macOS 27.2, the integrated renderer produced a 1024 × 1024 poster and recolored a train in a fixed reference. Each job used a fresh worker, a prepared caption and seed 20261214. Times include model loading, encoding, sampling, decoding and saving. These are single observations. Performance varies with the image and system load.
+
+| Job | MLX | Standard (MPS) |
+| --- | ---: | ---: |
+| Auto generation, 12 steps | 486 s | 510 s |
+| Auto reference edit, 12 steps | 590 s | 635 s |
+
+Both edits preserved the title pixel for pixel. Standard changed fewer pixels outside the train area. Generation spent about 446 seconds sampling with MLX and 447 with Standard, so most of the time difference came from other stages.
 
 ## Start a conversation
 

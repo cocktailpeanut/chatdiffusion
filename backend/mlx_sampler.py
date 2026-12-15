@@ -4,6 +4,7 @@ Only tensors cross the process boundary. The optional environment contains
 mflux and its own dependencies. It never opens the app library or downloads
 model weights.
 """
+from contextlib import nullcontext
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,22 @@ import numpy as np
 
 
 MLX_PYTHON = Path(__file__).resolve().parents[1] / "edit-runtime/mlx-env/bin/python"
+REQUIREMENTS = Path(__file__).with_name("requirements-mlx.txt")
+VERIFIED = MLX_PYTHON.parents[1] / ".chatdiffusion-verified"
+
+
+def verified():
+    """The health endpoint must not import MLX or start a Metal context."""
+    if not MLX_PYTHON.is_file():
+        return False
+    try:
+        if VERIFIED.read_bytes() != REQUIREMENTS.read_bytes():
+            return False
+    except OSError:
+        return False
+    packages = MLX_PYTHON.parents[1] / "lib/python3.12/site-packages"
+    return ((packages / "mflux/models/ideogram4_6/transformer.py").is_file()
+            and any((packages / "mlx").glob("core.*.so")))
 
 
 def pack_inputs(text, references, noise, offset):
@@ -44,7 +61,7 @@ def unpack_output(tokens, h, w):
     return tokens.reshape(1, h, w, 2, 2, 32).transpose(0, 5, 3, 4, 1, 2).reshape(1, 128, h, w)
 
 
-def sample(weights, cond, latent, seed, sigmas, phase, progress):
+def sample(weights, cond, latent, seed, sigmas, phase, progress, *, scratch=None):
     import torch
     import comfy.sample
     from comfy.latent_formats import Ideogram46
@@ -59,7 +76,7 @@ def sample(weights, cond, latent, seed, sigmas, phase, progress):
         text = text[:, :-ASSISTANT_PROMPT_TOKENS]
     noise = comfy.sample.prepare_noise(latent["samples"], seed).cpu().float().numpy()
     arrays = pack_inputs(text.cpu().float().numpy(), refs, noise, IMAGE_POSITION_OFFSET)
-    with tempfile.TemporaryDirectory(prefix="chatdiffusion-mlx-") as tmp:
+    with (nullcontext(scratch) if scratch else tempfile.TemporaryDirectory(prefix="chatdiffusion-mlx-")) as tmp:
         folder = Path(tmp)
         np.savez(folder / "inputs.npz", **arrays, sigmas=sigmas.cpu().numpy())
         command = [str(MLX_PYTHON), "-u", str(Path(__file__).resolve()), str(weights), tmp]
@@ -95,10 +112,14 @@ def transformer_weights(source):
 def run(weights, folder, *, config=None):
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx.utils import tree_flatten
     from mflux.models.ideogram4_6.transformer import (
         Ideogram46Transformer, LLM_TOKEN, OUTPUT_IMAGE, REFERENCE_LATENT,
     )
 
+    # Comfy and the MLX subprocess share unified memory. Release BF16 sources
+    # as each group of projections is quantized instead of staging every layer.
+    mx.set_cache_limit(1024**3)
     model = Ideogram46Transformer(config)
     tensors = dict(transformer_weights(mx.load(str(weights))))
     # Comfy computes rotary frequencies from the model configuration. mflux
@@ -108,11 +129,17 @@ def run(weights, folder, *, config=None):
     del tensors
     nn.quantize(model, bits=4, group_size=64, mode="affine",
                 class_predicate=lambda _, layer: isinstance(layer, nn.Linear) and layer.weight.shape[1] % 64 == 0)
-    mx.eval(model.parameters())
+    params = tree_flatten(model.parameters())
+    for start in range(0, len(params), 12):
+        mx.eval([value for _, value in params[start:start + 12]])
+    del params
     mx.clear_cache()
     with np.load(folder / "inputs.npz", allow_pickle=False) as data:
         text, refs, z, positions = (mx.array(data[key]) for key in ("text", "refs", "noise", "positions"))
         sigmas = data["sigmas"].tolist()
+    # Comfy FLOW starts from sigma * noise on the empty output canvas.
+    # The Ideogram scheduler clamps the first sigma just below one.
+    z = z * sigmas[0]
     n, r, output = text.shape[1], refs.shape[1], z.shape[1]
     indicator = mx.array([[LLM_TOKEN] * n + [REFERENCE_LATENT] * r + [OUTPUT_IMAGE] * output], dtype=mx.int32)
     segments = mx.ones_like(indicator)
@@ -131,7 +158,10 @@ def run(weights, folder, *, config=None):
         z = z + velocity[:, n + r:] * (sigma - following)
         mx.eval(z)
         print(f"step={i}", flush=True)
-    np.save(folder / "output.npy", np.asarray(z), allow_pickle=False)
+    result = np.asarray(z)
+    if not np.isfinite(result).all():
+        raise RuntimeError("MLX produced non-finite image latents.")
+    np.save(folder / "output.npy", result, allow_pickle=False)
 
 
 if __name__ == "__main__":

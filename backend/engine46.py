@@ -64,9 +64,8 @@ def weight_names():
 def mlx_available():
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return False
-    from mlx_sampler import MLX_PYTHON
-    return (MLX_PYTHON.is_file() and weight_names()[0] == WEIGHTS["bf16_dit"]["name"]
-            and any(MLX_PYTHON.parents[1].glob("lib/python*/site-packages/mflux/models/ideogram4_6/transformer.py")))
+    from mlx_sampler import verified
+    return verified() and weight_names()[0] == WEIGHTS["bf16_dit"]["name"] and available()
 
 
 def gpu_budget(free, total):
@@ -339,7 +338,8 @@ def render(request, budget, state, phase, progress):
         if request.get("backend") == "mlx":
             import mlx_sampler
             sampled = mlx_sampler.sample(MODELS / "diffusion_models" / dit_name, cond, latent,
-                                         request["seed"], sigmas, phase, progress)
+                                         request["seed"], sigmas, phase, progress,
+                                         scratch=request.get("mlx_scratch"))
         else:
             model = nodes.UNETLoader().load_unet(dit_name, "default")[0]
             if request.get("lora"):
