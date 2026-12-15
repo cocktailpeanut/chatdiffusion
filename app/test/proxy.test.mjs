@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {createServer} from "node:http";
+import {createServer, get} from "node:http";
 import {createInterface} from "node:readline";
+import {buffer} from "node:stream/consumers";
 import {after, before, test} from "node:test";
+import {setTimeout as delay} from "node:timers/promises";
 import {fileURLToPath} from "node:url";
 
 // Real HTTP in both directions, with an in-memory renderer and no model files.
 const parent = "abcdef123456";
 const id = "0123456789ab";
 const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255]);
+// This response size reproduced the paused-parser crash on Windows with Node 24.22.3.
+const largeImage = Buffer.alloc(475_062, 0x7f);
 const failure = {
   error:"Render failed", error_code:"out_of_memory",
   retry:{width:512, height:512, changes:{width:512, height:512}}
@@ -57,6 +61,11 @@ const renderer = createServer(async (req, res) => {
   if (req.url === "/image/preview.png?thumbnail=1") {
     res.writeHead(200, {"Content-Type":"image/webp"});
     return res.end(bytes);
+  }
+  if (req.url === "/image/large.png") {
+    // The Python renderer closes its HTTP connection after sending each image.
+    res.writeHead(200, {"Content-Type":"image/png", "Content-Length":largeImage.length, Connection:"close"});
+    return res.end(largeImage);
   }
   if (["/image/interrupted.png", "/image/cancelled.png"].includes(req.url)) {
     // Leave the stream open until the caller has actually received the first bytes.
@@ -197,6 +206,12 @@ test("async errors, queue snapshots and streamed failures preserve structured de
   });
 });
 
+test("a missing image returns a readable error before streaming starts", async () => {
+  const response = await request("/api/image?path=/image/missing.png");
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error, /404/);
+});
+
 test("upstream image interruption closes the partial response and leaves the proxy available", async () => {
   const response = await request("/api/image?path=/image/interrupted.png");
   assert.equal(response.status, 200);
@@ -217,5 +232,15 @@ test("cancelling an image download releases the renderer stream", async () => {
   const closed = once(streams.get("/image/cancelled.png"), "close", {signal:AbortSignal.timeout(3000)});
   await reader.cancel();
   await closed;
+  assert.equal((await (await request("/api/health")).json()).backend, "ok");
+});
+
+test("slow image downloads survive the renderer closing its connection", async () => {
+  const download = get(origin + "/api/image?path=/image/large.png", {signal:AbortSignal.timeout(5000)});
+  const [response] = await once(download, "response");
+  assert.equal(response.statusCode, 200);
+  await delay(100);
+  assert.deepEqual(await buffer(response), largeImage);
+  assert.equal(response.headers["content-length"], String(largeImage.length));
   assert.equal((await (await request("/api/health")).json()).backend, "ok");
 });

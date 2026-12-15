@@ -254,11 +254,13 @@ const server = http.createServer(async (req, res) => {
       const upstream = await backend.fetchImage(imagePath + (preview ? "?thumbnail=1" : ""), {
         signal: controller.signal
       });
+      const length = upstream.headers["content-length"];
+      if (length !== undefined) res.setHeader("Content-Length", length);
       res.writeHead(200, {
-        "Content-Type": upstream.headers.get("content-type") || "image/png",
+        "Content-Type": upstream.headers["content-type"] || "image/png",
         "Cache-Control": "max-age=31536000, immutable"
       });
-      await pipeline(upstream.body, res);
+      await pipeline(upstream, res);
     } catch (err) {
       if (res.headersSent || res.destroyed) {
         res.destroy();

@@ -1,4 +1,6 @@
 // Submit jobs to the local Ideogram 4.6 renderer and stream their progress.
+import http from "node:http";
+import https from "node:https";
 
 const POLL_INTERVAL_MS = 800;
 
@@ -72,10 +74,21 @@ export class BackendClient {
     return (await res.json()).items || [];
   }
 
-  // Streams the image bytes for a backend-relative image path.
-  async fetchImage(imagePath, { signal } = {}) {
-    const res = await fetch(`${this.baseUrl}${imagePath}`, { signal });
-    if (!res.ok) throw new Error(`backend image fetch responded ${res.status}`);
-    return res;
+  // Keep the image on Node streams end to end. With fetch, the renderer closing
+  // its connection while the browser is slow can abort the process in Undici.
+  fetchImage(imagePath, { signal } = {}) {
+    const url = new URL(imagePath, this.baseUrl);
+    const client = url.protocol === "https:" ? https : http;
+    return new Promise((resolve, reject) => {
+      const request = client.get(url, { signal }, response => {
+        if (response.statusCode !== 200) {
+          response.destroy();
+          reject(new Error(`backend image fetch responded ${response.statusCode}`));
+          return;
+        }
+        resolve(response);
+      });
+      request.once("error", reject);
+    });
   }
 }
