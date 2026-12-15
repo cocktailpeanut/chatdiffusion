@@ -72,7 +72,7 @@ def update_job(job, **changes):
 def public_job(job):
     fields = ("id", "created", "started_at", "stages", "status", "phase", "progress", "meta", "seed", "width", "height",
               "image", "init_image", "reference_image", "reference_images", "lora", "edit_size", "edit_method", "duration_ms", "error",
-              "effort", "steps", "renderer",
+              "effort", "steps", "renderer", "upscale_mode", "model",
               "error_code", "retry", "canvas", "decision", "action", "reply", "offer", "choices", "creative_freedom", "factor", "expansion", "selection_bounds", "engine")
     item = {key: job[key] for key in fields if key in job}
     item.update(can_vary=image_actions.can_vary(job), canvas_pending=job["status"] in ("queued", "running"))
@@ -170,7 +170,7 @@ def create_branch(body):
 
 def finish(job, started, **result):
     duration = round((time.monotonic() - started) * 1000)
-    engine = result.pop("engine", None) or {"chat": "qwen3-vl", "upscale": "realesrgan"}.get(result.get("action"), "ideogram4.6")
+    engine = result.pop("engine", None) or job.get("engine") or ("qwen3-vl" if result.get("action") == "chat" else "ideogram4.6")
     result["effort"] = job.get("effort", effort.DEFAULT)
     entry = dict(id=job["id"], created=job["created"], duration_ms=duration, meta=job["meta"],
                  engine=engine, **result)
@@ -233,6 +233,7 @@ def process_job(job, session):
         print(json.dumps({
             "job": job["id"], "status": job["status"], "mode": job.get("mode"),
             "decision": job.get("decision"), "action": job.get("action"),
+            "engine": job.get("engine"), "upscale_mode": job.get("upscale_mode"), "factor": job.get("factor"),
             "offer": job.get("offer"), "choice_count": len(job.get("choices") or []),
             "action_check_error": job.get("action_check_error"),
             "images": int(bool(job.get("init_image"))) + len(job.get("reference_images") or []),
@@ -291,17 +292,17 @@ def render_job(job, session, on_progress, on_phase):
         base_path = os.path.join(OUTPUT_DIR, base)
         if failed or not os.path.isfile(base_path):
             raise ValueError("The source image did not finish. Select an earlier image or start a new creation.")
-        if job["action"] == "upscale":
+        if job.get("upscale_mode") == "natural":
             session.close()
             result = session.request(dict(operation="upscale", reference=base_path, factor=job["factor"],
                                           output=os.path.join(OUTPUT_DIR, job_id + ".png")),
                                      on_progress=on_progress, on_phase=on_phase)
-            return dict(action="upscale", edit_method="upscale", init_image=base,
+            return dict(action="upscale", edit_method="upscale", init_image=base, upscale_mode="natural",
                         factor=job["factor"], width=job["width"], height=job["height"],
                         image=f"/image/{job_id}.png", **result)
         if compose:
             update_job(job, edit_method="compose")
-        elif job["selection"] is None and not job.get("expansion") and not job.get("variation"):
+        elif job["action"] == "edit" and job["selection"] is None and not job.get("expansion") and not job.get("variation"):
             width, height = engine46.canvas(base_path, job["edit_size"])
             update_job(job, width=width, height=height, edit_method="edit")
     elif not engine46.has_caption(job["instruction"], False):
@@ -321,7 +322,7 @@ def render_job(job, session, on_progress, on_phase):
         reference_images=[os.path.join(OUTPUT_DIR, name) for name in extras], lora=job["lora"],
         history=recent_edit_requests(base[:-4]) if base and job.get("edit_method") == "edit" and not job.get("variation") else None,
         selection=job["selection"], compose=compose, session=session, freedom=job["requested_freedom"],
-        expansion=job.get("expansion"),
+        expansion=job.get("expansion"), upscale_factor=job.get("factor"),
         style_reference=job["meta"].get("style_reference") if "mode" in job or job.get("variation") else None,
         on_progress=on_progress, on_phase=on_phase,
     )
@@ -333,6 +334,8 @@ def render_job(job, session, on_progress, on_phase):
         "preset": engine46.PRESET if steps == 12 else "euler_6",
         "caption": None if "instruction_caption" in effective else effective,
     }
+    if job["action"] == "upscale":
+        sidecar.update(upscale_mode=job["upscale_mode"], factor=job["factor"])
     if "creative_freedom" in job:
         sidecar["creative_freedom"] = job["creative_freedom"]
     if base:
@@ -388,7 +391,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "features": {"chat": ready, "branch": True, "text_to_image": ready, "native_edit": ready, "selection_edit": ready,
                                               "creative_freedom": creative_freedom.LEVELS, "efforts": effort.LEVELS,
                                               "mlx": engine46.mlx_available(),
-                                              "upscale": [2, 4] if image_actions.upscale_ready() else [],
+                                              "upscale": [f for f in image_actions.NATURAL_MODELS if image_actions.upscale_ready(f)],
+                                              "creative_upscale": [2, 4] if ready else [],
                                               "expand": ready, "variations": [2, 4] if ready else [],
                                               "max_references": engine46.MAX_REFERENCES, "loras": sorted(engine46.available_loras())}})
             return
@@ -419,7 +423,8 @@ class Handler(BaseHTTPRequestHandler):
                 "edit_method": job.get("edit_method"),
                 "creative_freedom": job.get("creative_freedom"),
                 "effort": job.get("effort"), "steps": job.get("steps"), "renderer": job.get("renderer"),
-                "engine": job.get("engine"),
+                "engine": job.get("engine"), "model": job.get("model"),
+                "upscale_mode": job.get("upscale_mode"), "factor": job.get("factor"),
                 "error": job.get("error"), "error_code": job.get("error_code"), "retry": job.get("retry"),
                 "canvas": job.get("canvas"), "canvas_pending": job["canvas_pending"], "decision": job.get("decision"),
             })
@@ -550,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as err:
                 self.send_json(400, {"error": str(err)})
                 return
-            if self.path == "/variations":
+            if self.path == "/variations" or batch[0].get("upscale_mode") == "creative":
                 for item in batch:
                     item.update(effort=level, renderer=renderer)
             self.send_json(200, enqueue(batch))

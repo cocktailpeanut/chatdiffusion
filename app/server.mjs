@@ -31,7 +31,7 @@ function resolveBackendUrl() {
   return fallback;
 }
 const BACKEND_URL = resolveBackendUrl();
-const BUILD = "52";
+const BUILD = "53";
 const backend = new BackendClient(BACKEND_URL);
 
 function submit(body, route) {
@@ -85,7 +85,7 @@ async function generate(body, route, emit) {
   const started = Date.now();
   const {job_id, item} = await submit(body, route);
   const {seed} = item;
-  const engine = route === "/upscale" ? "realesrgan" : "ideogram4.6";
+  const engine = item.engine || "ideogram4.6";
   emit({ type: "stage", job_id, stage: route === "/chat" ? "conversation" : "render",
     engine: route === "/chat" ? "qwen3-vl" : engine, editing: !!item.init_image, seed, stages: item.stages });
   const job = await backend.wait(job_id, {
@@ -105,7 +105,8 @@ async function generate(body, route, emit) {
     return;
   }
   emit({
-    type: "done", id: job_id, action: job.action, engine, canvas: job.canvas, decision: job.decision,
+    type: "done", id: job_id, action: job.action, engine: job.engine || engine, canvas: job.canvas, decision: job.decision,
+    upscale_mode: job.upscale_mode, factor: job.factor, model: job.model,
     effort: job.effort, steps: job.steps, renderer: job.renderer,
     image_id: path.posix.basename(job.image_url, ".png"),
     image_url: `/api/image?path=${encodeURIComponent(job.image_url)}`,

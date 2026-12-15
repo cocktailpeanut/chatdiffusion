@@ -39,6 +39,18 @@ const renderer = createServer(async (req, res) => {
     uploads.push({url:req.url, bytes:Buffer.concat(chunks)});
     return json(201, {image_id:id});
   }
+  if (req.url === "/upscale") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const {upscale_mode="natural",factor} = JSON.parse(body);
+    const engine = upscale_mode === "natural" ? "swinir" : "ideogram4.6";
+    return json(200,{job_id:engine,item:{engine,factor,upscale_mode}});
+  }
+  if (["/job/swinir","/job/ideogram4.6"].includes(req.url)) {
+    const engine = req.url.slice(5);
+    return json(200,{engine,status:"done",action:"upscale",image_url:"/image/"+id+".png",
+      factor:2,upscale_mode:engine==="swinir"?"natural":"creative"});
+  }
   if (req.url === "/chat") {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -204,6 +216,17 @@ test("async errors, queue snapshots and streamed failures preserve structured de
   assert.deepEqual(events.at(-1), {
     type:"error", message:failure.error, error_code:failure.error_code, retry:failure.retry
   });
+});
+
+test("streamed upscale stages and results report the actual engine and method", async () => {
+  for (const [mode, engine] of [["natural","swinir"],["creative","ideogram4.6"]]) {
+    const response = await submit({image_id:id, factor:2, upscale_mode:mode}, false, "upscale");
+    const [stage, done] = (await response.text()).trim().split("\n").map(JSON.parse);
+    assert.equal(stage.engine, engine);
+    assert.equal(done.engine, engine);
+    assert.equal(done.upscale_mode, mode);
+    assert.equal(done.factor, 2);
+  }
 });
 
 test("a missing image returns a readable error before streaming starts", async () => {

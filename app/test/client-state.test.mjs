@@ -7,6 +7,32 @@ const read = file => readFileSync(new URL("../public/" + file, import.meta.url),
 const state = {};
 runInNewContext(read("conversation-state.js"), state);
 
+test("upscale history keeps each method and size independent, including old files", () => {
+  const ui = {
+    document:{querySelectorAll:()=>[]}, CSS:{escape:id=>id}, dialog:{open:true}, $:()=>({})
+  };
+  runInNewContext(read("image-actions.js"), ui);
+  const sizes = ui.createResolutions();
+  const original = {id:"abcdef123456", width:1200, height:1100};
+  function copy(id, mode, factor, status) {
+    return {id, action:"upscale", init_image:original.id+".png", meta:{parent:original.id},
+      upscale_mode:mode, factor, status, image_url:status==="done" ? id+".png" : undefined};
+  }
+  sizes.update(copy("old", undefined, 2, "done"));
+  assert.equal(sizes.current(original), original);
+  for (const [mode, factor] of [["natural",2], ["creative",2], ["natural",4]]) {
+    const id = mode+factor;
+    sizes.update(copy(id, mode, factor, "queued"));
+    sizes.update(copy(id, mode, factor, "done"));
+    assert.equal(sizes.current(original).id,id);
+  }
+  sizes.update(copy("oldest",undefined,4,"done"));
+  assert.equal(sizes.current(original).id,"natural4");
+  assert.equal(ui.upscaleName(copy("old",undefined,2,"done")), "Real-ESRGAN 2×");
+  assert.equal(ui.upscaleLimit(original,{factor:4,upscale_mode:"creative"}),"Too large");
+  assert.equal(ui.upscaleLimit(original,{factor:4,upscale_mode:"natural"}),"");
+});
+
 test("only server actions create buttons and carried proposals show the original text", () => {
   const reply = "Apply changes. Which image did you mean?";
   assert.equal(state.replyButtons({reply}).length, 0);

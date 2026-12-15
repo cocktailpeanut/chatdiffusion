@@ -11,39 +11,63 @@ import engine46
 from selection import rectangle_bounds
 
 
-WEIGHT = engine46.WEIGHTS["upscale"]
-MODEL = engine46.MODELS / WEIGHT["folder"] / WEIGHT["name"]
-UPSCALE_STAGES = [{"id": "loading_model", "label": "Loading Real-ESRGAN"},
+NATURAL_MODELS = {scale: engine46.WEIGHTS[f"swinir_{scale}x"] for scale in (2, 4)}
+UPSCALE_STAGES = [{"id": "loading_model", "label": "Loading SwinIR"},
                   {"id": "upscale", "label": "Upscaling tiles"},
                   {"id": "save", "label": "Saving image"}]
+# A fixed reference edit avoids a second prompt-writing model pass and keeps
+# unrelated conversation instructions out of a one-click enlargement.
+CREATIVE_UPSCALE = json.dumps({"instruction_caption": {
+    "high_level_instruction": "Upscale image 1, sharpening fine details without changing the content, style or composition.",
+    "content_change_instructions": [{"type": "upscale", "desc": "Restore fine detail with crisp, precise edges, preserving the original texture."}],
+    "content_that_stay_the_same": [{"type": "layout_reference", "desc": "Keep the same composition, shapes, positions, objects and text as in image 1."}],
+    "style_change_instructions": [],
+    "style_that_stay_the_same": [{"type": "style_reference", "desc": "Keep the same style, lighting, contrast and colors as in image 1."}],
+}})
 SIDES = ("left", "top", "right", "bottom")
 
 
-def upscale_ready():
-    return engine46.weight_ready(MODEL, WEIGHT["sha256"])
+def natural_model(factor):
+    spec = NATURAL_MODELS[factor]
+    return engine46.MODELS / spec["folder"] / spec["name"]
 
 
-def upscale_size(size, factor):
+def upscale_ready(factor):
+    return engine46.weight_ready(natural_model(factor), NATURAL_MODELS[factor]["sha256"])
+
+
+def upscale_size(size, factor, mode="natural"):
     if type(factor) is not int or factor not in (2, 4):
         raise ValueError("Choose 2× or 4×.")
-    w, h = size
-    if w * h * factor**2 > 8192**2 or max(size) * factor > 16384:
+    w, h = (n * factor for n in size)
+    if mode == "creative":
+        try:
+            return engine46.canvas_size(w, h, "original")
+        except ValueError:
+            raise ValueError("Creative requires a canvas of 256–8192 pixels per edge, up to 16 MP and 6:1. Try Natural or a different scale.") from None
+    if mode != "natural":
+        raise ValueError("Choose natural or creative upscaling.")
+    if w * h > 8192**2 or max(w, h) > 16384:
         raise ValueError("Upscaled images can be at most 64 MP and 16,384 pixels per side. Try a smaller scale.")
-    return w * factor, h * factor
+    return w, h
 
 
 def upscale(request, phase, progress):
-    """Run a 4× network on overlapping tiles. Trim the halo before stitching."""
+    """Run the native-scale SwinIR network on overlapping tiles in FP32."""
     import numpy as np
     import torch
     from spandrel import ModelLoader
 
-    if not upscale_ready():
-        raise ValueError("Missing or invalid Real-ESRGAN weights. Run Install in Pinokio.")
+    factor = request["factor"]
+    if not upscale_ready(factor):
+        raise ValueError(f"Missing or invalid SwinIR {factor}× weights. Run Install in Pinokio.")
     device = torch.device("cuda" if torch.cuda.is_available() else
                           "mps" if torch.backends.mps.is_available() else "cpu")
-    state = torch.load(MODEL, map_location="cpu", weights_only=True)
+    path = natural_model(factor)
+    state = torch.load(path, map_location="cpu", weights_only=True)
     model = ModelLoader().load_from_state_dict(state).eval().to(device)
+    if model.scale != factor:
+        raise ValueError("The SwinIR checkpoint does not match the requested scale.")
     with Image.open(request["reference"]) as image:
         source = image.convert("RGB")
 
@@ -54,19 +78,16 @@ def upscale(request, phase, progress):
 
     phase("upscale")
     with torch.inference_mode():
-        result = upscale_tiles(source, request["factor"], render, progress)
+        result = upscale_tiles(source, factor, render, progress)
     phase("save")
     result.save(request["output"])
-    return {"model": WEIGHT["name"]}
+    return {"model": path.name}
 
 
 def upscale_tiles(source, factor, render, progress):
     result = Image.new("RGB", upscale_size(source.size, factor))
-    # The network always renders 4×. Smaller input tiles also reduce peak
-    # working memory when the user chooses a 2× output.
-    tile = 128 if factor == 2 else 256
-    # The discarded border supplies context to all 32 convolution layers.
-    border = 40
+    # Keep tile origins and context aligned to SwinIR's 8-pixel windows.
+    tile, border = 256, 40
     total = math.ceil(source.width / tile) * math.ceil(source.height / tile)
     done = 0
     for y in range(0, source.height, tile):
@@ -75,8 +96,8 @@ def upscale_tiles(source, factor, render, progress):
             x1, y1 = min(x+tile, source.width), min(y+tile, source.height)
             crop = source.crop((x0, y0, min(x1+border, source.width), min(y1+border, source.height)))
             patch = render(crop)
-            if factor == 2:
-                patch = patch.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
+            if patch.size != (crop.width * factor, crop.height * factor):
+                raise ValueError("Unexpected SwinIR tile dimensions.")
             patch = patch.crop(((x-x0)*factor, (y-y0)*factor, (x1-x0)*factor, (y1-y0)*factor))
             result.paste(patch, (x*factor, y*factor))
             done += 1
@@ -240,12 +261,21 @@ def requests_for(directory, route, body):
     settings = dict(init_image=filename, reference_images=[], meta=meta, lora=None, edit_size="original")
     if route == "/upscale":
         factor = body.get("factor")
-        w, h = upscale_size(size, factor)
-        if not upscale_ready():
-            raise ValueError("Missing or invalid Real-ESRGAN weights. Run Install in Pinokio.")
-        meta["message"] = f"Upscale {factor}×"
-        return [dict(settings, action="upscale", edit_method="upscale", stages=UPSCALE_STAGES,
-                     width=w, height=h, factor=factor)]
+        mode = body.get("upscale_mode", "natural")
+        w, h = upscale_size(size, factor, mode)
+        meta["message"] = f"{mode.capitalize()} upscale {factor}×"
+        settings.update(action="upscale", edit_method="upscale", upscale_mode=mode,
+                        width=w, height=h, factor=factor)
+        if mode == "creative":
+            if not engine46.available():
+                raise ValueError("Creative upscaling requires Ideogram. Run Install in Pinokio.")
+            settings.update(engine="ideogram4.6", instruction=CREATIVE_UPSCALE, seed=fresh_seed(set()),
+                            stages=engine46.render_stages(CREATIVE_UPSCALE, True))
+        else:
+            if not upscale_ready(factor):
+                raise ValueError(f"Missing or invalid SwinIR {factor}× weights. Run Install in Pinokio.")
+            settings.update(engine="swinir", stages=UPSCALE_STAGES)
+        return [settings]
 
     selection = body.get("selection")
     if selection is not None:

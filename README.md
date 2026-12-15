@@ -6,7 +6,7 @@ ChatDiffusion lets you chat, brainstorm, discuss pictures and create or edit ima
 
 Open the project in Pinokio, click **Install**, then **Start** and **Open Web UI**. Use **Update** on an existing installation. Pinokio assigns the web address at launch.
 
-Installation checks the structure and length of the managed Safetensors files and verifies Real-ESRGAN by SHA-256. If a download was interrupted, run **Install** again. It keeps an invalid file beside the original path with an `.invalid-…` suffix before fetching a replacement. Structural checks cannot detect all changes to tensor data. The app runs locally after installation.
+Installation checks the structure and length of the managed Safetensors files and verifies both SwinIR checkpoints by SHA-256. If a download was interrupted, run **Install** again. It keeps an invalid file beside the original path with an `.invalid-…` suffix before fetching a replacement. Structural checks cannot detect all changes to tensor data. The app runs locally after installation.
 
 ChatDiffusion starts in dark mode. The theme button in the upper right switches between light and dark. Your browser remembers the choice for that web address.
 
@@ -24,7 +24,7 @@ The selector beside the composer starts on **Auto**. It applies to new requests 
 | Auto | Uses the installed Instruct model | 12 Euler steps |
 | Thinking | Uses the optional Qwen3-VL 8B Thinking model for discussion, critique and planning | The same 12 steps as Auto |
 
-All three use Instruct for intent, reference selection and suggested actions. Try asking for an edit proposal before approving it. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Upscaling has its own model.
+All three use Instruct for intent, reference selection and suggested actions. Try asking for an edit proposal before approving it. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Natural upscaling runs independently of effort. Creative uses the selected renderer and step count with a fixed instruction.
 
 Choosing **Thinking** checks local files first. **Download** fetches about 5.76 GB from [mlx-community/Qwen3-VL-8B-Thinking-4bit](https://huggingface.co/mlx-community/Qwen3-VL-8B-Thinking-4bit/tree/e68aa09bc7df2d41ba8f96e4f12118097b61d19a). Closing the dialog before confirming leaves the previous effort selected. You can close it during a download and keep working. Open **Image settings → Manage Thinking** to check progress, pause, resume or remove the files. After closing the dialog, select Thinking again when the download finishes. Removal waits until no requests or downloads are using the files.
 
@@ -141,9 +141,11 @@ With a 5 GiB PyTorch cap on the RTX A4500, 1920 × 1080 and 2496 × 1664 edits b
 
 ## Image tools
 
-Choose **Upscale 2×** under a result to start immediately. The adjacent arrow offers **4×** and lets you switch between saved sizes. These copies stay together in Chat and Gallery. Edits and variations still use the original working image, so viewing an enlarged copy keeps later edits at the same cost. Open **More** for **Expand** and, on eligible images, **Regenerate**. On narrow screens, **Variations** also moves into **More**. You can also open an image in **Gallery** to use the editor tools.
+Choose **Upscale 2×** under a result to start Natural immediately. Use the adjacent arrow or the Download menu to choose **Natural** or **Creative** at 2× or 4×. You can switch between all saved copies, including older Real-ESRGAN files. These copies stay together in Chat and Gallery. Edits and variations still use the original working image, so viewing an enlarged copy keeps later edits at the same cost. Open **More** for **Expand** and, on eligible images, **Regenerate**. On narrow screens, **Variations** also moves into **More**. You can also open an image in **Gallery** to use the editor tools.
 
-- **Upscale** enlarges the image 2× or 4× on this computer. Install includes [Real-ESRGAN general x4v3](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0). The network enlarges overlapping tiles 4×. The 2× option downsamples the result using Lanczos. Neural upscaling can smooth grain and infer fine details. Use **Compare** on the result to slide between the original and enlarged versions. At **100%**, drag the picture or focus it and use the arrow keys to pan. Hold Shift for larger steps. The output is limited to 8192² pixels in total and 16,384 pixels per side.
+- **Natural** uses [SwinIR-S](https://github.com/JingyunLiang/SwinIR) to enlarge overlapping tiles at the requested scale while preserving existing detail. Install and Update include both native models (34.4 MB combined). Existing Real-ESRGAN weights are left in place. The output limit is 8192² pixels in total and 16,384 pixels per side.
+- **Creative** uses the installed Ideogram 4.6 model to reconstruct details from the original image. This takes longer and can alter textures, faces, text or objects. It uses 6 steps on Fast and 12 on Auto or Thinking. Choose a size within the Ideogram limits of 256–8192 pixels per edge, 4096² total pixels and a maximum 6:1 aspect ratio.
+- **Compare** opens a slider between the original and the displayed copy. At **100%**, drag the picture or focus it and use the arrow keys to pan. Hold Shift for larger steps.
 - **Variations** queues 2 or 4 new seeds with the same saved description, references, dimensions and LoRA. Choose a thumbnail in the version picker to continue from it. This works on saved full-image renders with a reusable caption, including layouts and edits. Uploads, selection edits, expanded canvases and upscales have no replayable full-image description. **Regenerate** changes the prompt preparation level and holds the seed fixed.
 - **Expand** lets you drag edges and corners, enter each margin in pixels, or choose a canvas preset. Describe what to add or leave the prompt empty. The model fills the new space and ChatDiffusion copies the original pixels back into place. Check the join, especially around objects cut off at an edge. The usual Ideogram canvas limits apply to the expanded image.
 - **Expand a selection.** Open an image, choose **Rectangle**, draw around what you want to keep and click **Keep selection & expand**. For example, place the rectangle just inside a screenshot’s black borders. The preview and model use only that rectangle. Margins start from its edges. The selected pixels stay identical in the new image, and the original file stays intact. Cancel to adjust the rectangle, or choose **Whole image** to expand the entire source. Sending an ordinary rectangle edit still changes the inside of the selection.
@@ -162,7 +164,7 @@ Set `effort` to `fast`, `auto` (default) or `thinking` on a chat or render reque
 | POST | `/api/branch` | Send a completed turn ID as `source`. The default `side` of `assistant` includes the reply. Use `user` to start before that prompt and supply your revised message on the next request. Optional `origin` identifies the source chat for the return link. HTTP 201 returns a JSON `item` with `action: "branch"`. Use `item.id` as the next request’s `parent`. |
 | POST | `/api/generate` | Send `message` and optional `width`, `height`, `seed`, `layout` and `lora`. The default canvas is 1024 × 1024. |
 | POST | `/api/regenerate` | Send a saved text-to-image `image_id` and `creative_freedom`. The server restores the original settings and creates a new image ID. |
-| POST | `/api/upscale` | Send `image_id` and `factor` (2 or 4). The result reports `action` as `upscale` and `engine` as `realesrgan`. |
+| POST | `/api/upscale` | Send `image_id`, `factor` (2 or 4) and optional `upscale_mode` (`natural` by default or `creative`). Creative accepts `effort` and `renderer`. Results include `action` set to `upscale`, `factor`, `upscale_mode` and `engine` (`swinir` or `ideogram4.6`). `/api/health` lists available factors in `backend_features.upscale` and `backend_features.creative_upscale`. |
 | POST | `/api/expand` | Send `image_id`, `margins` with integer `left`, `top`, `right`, `bottom` pixel counts, and optional `message`. At least one margin must be positive. Optional `selection` specifies `x`, `y`, `width` and `height` in whole source pixels from the top left. Margins are added to the selection size. Brush masks are unsupported. Jobs and history report `edit_method` as `expand` and, for a rectangle, `selection_bounds` as `[left, top, right, bottom]` with exclusive right and bottom edges. |
 | POST | `/api/variations` | Send a saved `image_id` where history reports `can_vary`, plus `count` (2 or 4). Always returns HTTP 202. Poll `/api/jobs` for each ID in `items`. Each job records `meta.variation_of`. |
 | POST | `/api/upload` | Send raw image bytes, up to 25 MB. Returns `image_id`, `width` and `height` after applying the photo’s orientation. |
@@ -245,7 +247,7 @@ const edit = await render("edit", {
 });
 console.log(base + edit.image_url);
 const image_id = first.image_id;
-console.log(await render("upscale", { image_id, factor: 2 }));
+console.log(await render("upscale", { image_id, factor: 2, upscale_mode: "natural" }));
 // Omit selection to expand the whole image.
 console.log(await render("expand", {
   image_id, selection: { x: 16, y: 0, width: 992, height: 1024 },
@@ -291,7 +293,7 @@ edit = render("edit", message="Make the teapot blue",
               image_id=first["image_id"], parent=first["image_id"])
 print(base + edit["image_url"])
 image_id = first["image_id"]
-print(render("upscale", image_id=image_id, factor=2))
+print(render("upscale", image_id=image_id, factor=2, upscale_mode="creative"))
 print(render("expand", image_id=image_id, selection=dict(x=16, y=0, width=992, height=1024),
              margins=dict(left=128, top=0, right=128, bottom=0)))
 batch = requests.post(base + "/api/variations", json=dict(image_id=image_id, count=2))
@@ -315,7 +317,7 @@ Generate an image, then replace `IMAGE_ID` with the ID from its `done` event. To
 curl -N -H 'Content-Type: application/json' -d '{"message":"A red ceramic teapot on a table"}' http://127.0.0.1:8123/api/generate
 curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","creative_freedom":"medium"}' http://127.0.0.1:8123/api/regenerate
 curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","parent":"IMAGE_ID","message":"Make the teapot blue"}' http://127.0.0.1:8123/api/edit
-curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","factor":2}' http://127.0.0.1:8123/api/upscale
+curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","factor":2,"upscale_mode":"natural"}' http://127.0.0.1:8123/api/upscale
 curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","selection":{"x":16,"y":0,"width":992,"height":1024},"margins":{"left":128,"top":0,"right":128,"bottom":0}}' http://127.0.0.1:8123/api/expand
 curl -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","count":2}' http://127.0.0.1:8123/api/variations
 curl http://127.0.0.1:8123/api/jobs

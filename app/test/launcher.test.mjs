@@ -67,3 +67,14 @@ test("installation checks each end of the model download sequence without deleti
   assert.equal(before.params.message, after.params.message + " --prepare");
   assert.ok(!install.run.some(step => step.method === "fs.rm"));
 });
+
+test("both native SwinIR scales are installed and required, legacy weights are optional", async () => {
+  const downloads = install.run.filter(s => s.method === "fs.download" && s.params.dir.endsWith("/upscale_models"));
+  assert.equal(downloads.length, 2);
+  for (const scale of [2,4]) {
+    const name = "SwinIR-S_x" + scale + ".pth";
+    assert.ok(downloads.some(s => s.params.uri.endsWith(name)));
+    assert.equal((await defaultItem({missing:name})).href, "install.js");
+  }
+  assert.equal((await defaultItem({missing:"realesr-general-x4v3.pth"})).href, "start.js");
+});

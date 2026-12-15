@@ -35,11 +35,17 @@
     "remote": "flux2-vae.safetensors",
     "revision": "9428166050331d71e8376674049d9125776e9333"
   },
-  "upscale": {
+  "swinir_2x": {
     "folder": "upscale_models",
-    "name": "realesr-general-x4v3.pth",
-    "uri": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
-    "sha256": "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292"
+    "name": "002_lightweightSR_DIV2K_s64w8_SwinIR-S_x2.pth",
+    "uri": "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/002_lightweightSR_DIV2K_s64w8_SwinIR-S_x2.pth",
+    "sha256": "193b229909ca89cd8b55de9c9e7fce146ae759d59dfcd78d8feb9dd1d6fa0fd7"
+  },
+  "swinir_4x": {
+    "folder": "upscale_models",
+    "name": "002_lightweightSR_DIV2K_s64w8_SwinIR-S_x4.pth",
+    "uri": "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/002_lightweightSR_DIV2K_s64w8_SwinIR-S_x4.pth",
+    "sha256": "09fad24e32ae62722e1a055efde9921328f4137981bab0a42a4a3a806306c58e"
   },
   "magic_prompt": {
     "folder": "loras",

@@ -14,7 +14,7 @@ module.exports = {
     const installed = info.exists("edit-runtime/env/pyvenv.cfg") &&
       info.exists("edit-runtime/env/" + python) &&
       info.exists("edit-runtime/ComfyUI/comfy_extras/nodes_ideogram4.py") &&
-      ready("vae") && ready("magic_prompt") && ready("upscale") &&
+      ready("vae") && ready("magic_prompt") && ready("swinir_2x") && ready("swinir_4x") &&
       ((ready("nvidia_dit") && ready("nvidia_encoder")) || (ready("bf16_dit") && ready("bf16_encoder")))
     let running = {
       install: info.running("install.js"),
