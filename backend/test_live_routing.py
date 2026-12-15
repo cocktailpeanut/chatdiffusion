@@ -28,9 +28,20 @@ poster = turn('What does the poster say, and what color is the train? Please jus
     turn('Brainstorm two ways to change only the train color, one of them emerald green. Keep this a discussion.',
          '1. Swap the train’s yellow paint for a rich, saturated emerald green — bold and nature-inspired, instantly elevating the poster’s mood.\n\n2. Apply a translucent emerald green overlay over the train while keeping its original yellow base visible — creating a layered, modern, slightly vintage effect.')
 
+proposal_request = "I like emerald green. Propose the exact edit while keeping the lettering, bridge, and lighting unchanged."
+# Preserve the live Qwen history. Different wording in the brainstorming turn
+# can cause a plain approval to be misclassified as an instruction to revise.
+pending_poster = (
+    turn(poster[0][1], 'The poster says "NIGHT RAIL" in white text at the top. The train is yellow.')
+    + turn(poster[2][1], "1. Replace the current yellow train with a vibrant emerald green, keeping all other poster elements unchanged.\n\n"
+           "2. Shift the train’s color to a metallic teal-green — a cool, modern alternative to emerald, still distinct but slightly more subdued.")
+    + turn(proposal_request, "I’d change the train’s color to emerald green, matching the original shape, lighting, and shadows precisely. "
+           "I’d leave the lettering, bridge, and overall composition untouched to preserve the poster’s original design and mood.")
+)
+
 # C = words, G = generate, E = edit. The primary regression is words vs pixels.
 CASES = [
-    ("C", poster, 'I like emerald green. Propose the exact edit while keeping the lettering, bridge, and lighting unchanged.'),
+    ("C", poster, proposal_request),
     ("C", poster, 'Suggest a precise change for the train, keeping the lettering as it is.'),
     ("C", poster, 'Write a proposal for how to make the sky lighter.'),
     ("C", poster, 'Draft the specific adjustments to the colors for my review.'),
@@ -102,6 +113,10 @@ CASES = [
     ("C", first, "Donne-moi trois idées pour une affiche de voyage."),
     ("C", art, "この写真の構図について教えて。"),
     ("E", art, "背景を夕焼けに変えて。"),
+    ("E", pending_poster, "Apply that change."),
+    ("E", pending_poster, "Do it, but make the train blue instead."),
+    ("C", pending_poster, "Don't apply that yet."),
+    ("C", pending_poster, "Would the lettering still be clear?"),
 ]
 
 
@@ -117,8 +132,8 @@ class LocalRoutingTests(unittest.TestCase):
             engine46.configure()
             ask = chat.decoder(engine46.load_encoder(), 42)
             for expected, history, message in CASES:
-                active = history in (art, critique, crop, poster)
-                offer = "edit" if history in (critique, crop) else "generate" if history == pitch else None
+                active = history in (art, critique, crop, poster, pending_poster)
+                offer = "edit" if history in (critique, crop, pending_poster) else "generate" if history == pitch else None
                 req = dict(mode="auto", previous=history, message=message, attachments=[],
                            active="a" * 12 + ".png" if active else None, offer=offer)
                 start = time.monotonic()
@@ -128,8 +143,10 @@ class LocalRoutingTests(unittest.TestCase):
                 with self.subTest(message=message, decision=intent):
                     actual = {"generate": "G", "edit": "E"}.get(action, "C")
                     self.assertEqual(actual, expected)
-                    if offer and message in ("Generate it.", "Yeah, do that."):
+                    if offer and message in ("Generate it.", "Yeah, do that.", "Apply that change."):
                         self.assertEqual(intent, "accept")
+                    if message in ("Do it, but make the train blue instead.", "Just the light, leave the sky alone."):
+                        self.assertEqual(intent, "edit")
                     if message == "Why would that help?":
                         self.assertEqual(intent, "followup")
         print(f"{len(times)} decisions, warm median {statistics.median(times[1:])*1000:.0f} ms")

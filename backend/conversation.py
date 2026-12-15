@@ -189,9 +189,16 @@ _ROUTE = """Choose exactly ONE digit for the latest user message. Use conversati
 9 = Inspect the picture to suggest improvements or give a critique. "What would you improve?"
 {review}Only explicit requests to create or change a picture now may return 1, 2 or 8. Never treat negations, hypothetical or tentative discussion ("what if...") or deferred requests ("don't generate it yet") as approval. A compliment like "I love this" is not a request. If unsure choose 0."""
 
-ROUTE = _ROUTE.format(
-    new_image="Render a NEW image now from a description or chosen idea.",
-    plan="Give an actionable plan for improving an image, based on previous advice.", review="", variant="")
+def _route_prompt(*, new_image="Render a NEW image now from a description or chosen idea.", variant=""):
+    return _ROUTE.format(new_image=new_image, variant=variant, review="",
+                         plan="Give an actionable plan for improving an image, based on previous advice.")
+
+
+ROUTE = _route_prompt()
+PENDING_EDIT_ROUTE = _route_prompt(variant=" Applying the proposal as given is 8.")
+IDEA_ROUTE = _route_prompt(
+    new_image="Render a NEW image, including trying a chosen idea in a particular medium. "
+              "A request to try a visual style on a concept is 1 unless the user asks for text.")
 # A discussion has a canvas but no pending proposal. The requested output
 # may still be a plan for review, even when it specifies exact changes.
 DISCUSSION_ROUTE = _ROUTE.format(
@@ -251,8 +258,12 @@ def classify(req, ask):
         data["pending_proposal"] = pending
     data["latest_user_message"] = req["message"]
     q = json.dumps(data, ensure_ascii=False) + "\nResponse type (one digit):"
-    discussing = req["active"] and not pending and not req["attachments"] and req["previous"]
-    intent = INTENTS.get(ask(DISCUSSION_ROUTE if discussing else ROUTE, q, limit=1))
+    policy = ROUTE
+    if pending == "edit":
+        policy = PENDING_EDIT_ROUTE
+    elif not pending and not req["attachments"] and req["previous"]:
+        policy = DISCUSSION_ROUTE if req["active"] else IDEA_ROUTE
+    intent = INTENTS.get(ask(policy, q, limit=1))
     if intent == "accept" and not pending:
         return "chat"
     return intent or ("inspect" if has_image else "chat")
