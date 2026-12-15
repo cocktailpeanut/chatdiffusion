@@ -13,6 +13,7 @@ function retrySizeLabel({width, height}) {
 }
 
 function bindResultMenu(trigger, menu, populate) {
+  const available = () => Array.from(menu.querySelectorAll("button:enabled,a[href]")).filter(node => node.offsetWidth);
   menu.popover = "auto";
   trigger.popoverTargetElement = menu;
   trigger.setAttribute("aria-expanded", "false");
@@ -27,7 +28,7 @@ function bindResultMenu(trigger, menu, populate) {
       const top = rect.bottom + menu.offsetHeight + 8 > innerHeight ? rect.top - menu.offsetHeight - 5 : rect.bottom + 5;
       menu.style.left = left + "px";
       menu.style.top = Math.max(8, top) + "px";
-      [...menu.children].find(node => node.offsetWidth && !node.disabled)?.focus({preventScroll:true});
+      available()[0]?.focus({preventScroll:true});
     });
   });
   menu.addEventListener("click", event => {
@@ -38,21 +39,47 @@ function bindResultMenu(trigger, menu, populate) {
   menu.addEventListener("keydown", e => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const choices = Array.from(menu.children).filter(node => node.offsetWidth && !node.disabled);
+    const choices = available();
+    if (!choices.length) return;
     const i = choices.indexOf(document.activeElement);
     choices[(i + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length]?.focus();
   });
 }
 
-// A saved upscale is another file for this image. Edits, variations, and
-// conversation ancestry always refer to the working image, even at 4× zoom.
+const UPSCALE_METHODS = {
+  natural: {label:"Natural", hint:"SwinIR · Preserves the original texture"},
+  creative: {label:"Creative", hint:"Ideogram · Slower, may change details"},
+  legacy: {label:"Real-ESRGAN", hint:"Previously saved copies"}
+};
+const UPSCALE_FORMATS = Object.keys(UPSCALE_METHODS).flatMap(upscale_mode =>
+  [2, 4].map(factor => ({upscale_mode, factor})));
+const ORIGINAL = {factor:1};
+const DEFAULT_UPSCALE = {upscale_mode:"natural", factor:2};
+
+function upscaleName(item) {
+  const method = UPSCALE_METHODS[item.upscale_mode] || UPSCALE_METHODS.legacy;
+  return method.label + " " + item.factor + "×";
+}
+
+function upscaleLimit(item, {upscale_mode, factor}) {
+  const w = item.width * factor, h = item.height * factor;
+  if (upscale_mode === "creative") {
+    if (Math.min(w, h) < 256) return "Too small";
+    if (Math.max(w, h) > 6 * Math.min(w, h)) return "Aspect ratio";
+    return w * h > 4096 ** 2 || Math.max(w, h) > 8192 ? "Too large" : "";
+  }
+  return w * h > 8192 ** 2 || Math.max(w, h) > 16384 ? "Too large" : "";
+}
+
+// A copy belongs to one source, method and size. Old files have no method.
+// Edits, variations and conversation ancestry always use the working image.
 function createResolutions() {
   const copies = new Map(), selected = new Map();
   const submitting = new Set(), downloads = new Set();
-  const key = (id, factor) => id + "/" + factor;
+  const key = (id, {upscale_mode = "legacy", factor}) => [id, upscale_mode, factor].join("/");
   const busy = item => item?.status === "queued" || item?.status === "running";
-  const copy = (item, factor) => factor === 1 ? item : copies.get(key(item.id, factor));
-  const current = item => copy(item, selected.get(item.id) || 1) || item;
+  const copy = (item, format) => format.factor === 1 ? item : copies.get(key(item.id, format));
+  const current = item => copy(item, selected.get(item.id) || ORIGINAL) || item;
   function source(item) {
     const id = item.meta?.parent;
     return id && item.action === "upscale" && [2, 4].includes(item.factor) && item.init_image === id + ".png" ? id : null;
@@ -72,21 +99,21 @@ function createResolutions() {
     link.click();
     link.remove();
   }
-  function failed(id, message, retry, save) {
+  function failed(id, format, message, retry, save) {
     const text = "Couldn’t upscale. " + message;
     const source = galleryItems.get(id);
     const factor = retry?.changes?.factor;
     if (dialog.open && editTarget?.source === id) {
       editor.showError(text + (factor ? " Try " + factor + "× from Image sizes." : ""));
     } else if (source && factor) {
-      notice(text, retrySizeLabel(retry), () => request(source, factor, save));
+      notice(text, retrySizeLabel(retry), () => request(source, {upscale_mode:format.upscale_mode, factor}, save));
     } else notice(text);
   }
   // Reconstruct from saved jobs, including histories returned newest first.
   function update(item) {
     const id = source(item);
     if (!id) return;
-    const k = key(id, item.factor);
+    const k = key(id, item);
     const previous = copies.get(k);
     if (previous && previous.id !== item.id) {
       if (previous.image_url && !item.image_url) return;
@@ -95,8 +122,8 @@ function createResolutions() {
     copies.set(k, item);
     if (busy(previous) || submitting.has(k)) {
       if (item.image_url) {
-        selected.set(id, item.factor);
-        const message = item.factor + "× image ready";
+        selected.set(id, {upscale_mode:item.upscale_mode, factor:item.factor});
+        const message = upscaleName(item) + " image ready";
         $("announcer").textContent = message;
         if (downloads.delete(k)) download(item);
         else if (!dialog.open && (gallery.active || !$("turn-" + id))) {
@@ -107,25 +134,25 @@ function createResolutions() {
         }
       } else if (item.status === "error") {
         const save = downloads.delete(k);
-        failed(id, item.error || "Try again.", item.retry, save);
+        failed(id, item, item.error || "Try again.", item.retry, save);
       }
     }
     if (!previous || previous.status !== item.status || previous.id !== item.id ||
-        previous.progress?.value !== item.progress?.value) refresh(id);
+        previous.phase !== item.phase || previous.progress?.value !== item.progress?.value) refresh(id);
   }
-  async function request(item, factor, save) {
-    const k = key(item.id, factor), existing = copy(item, factor);
+  async function request(item, format, save) {
+    const k = key(item.id, format), existing = copy(item, format);
     if (existing?.image_url) {
       if (save) download(existing);
       else {
-        selected.set(item.id, factor);
+        selected.set(item.id, format);
         refresh(item.id);
       }
       return;
     }
     if (save) {
       downloads.add(k);
-      $("announcer").textContent = "Preparing " + factor + "× download";
+      $("announcer").textContent = "Preparing " + upscaleName(format) + " download";
     }
     if (busy(existing) || submitting.has(k)) {
       refresh(item.id);
@@ -134,10 +161,10 @@ function createResolutions() {
     submitting.add(k);
     refresh(item.id);
     try {
-      await enqueue("upscale", {image_id:item.id, parent:item.id, factor});
+      await enqueue("upscale", {image_id:item.id, parent:item.id, ...format});
     } catch (err) {
       downloads.delete(k);
-      failed(item.id, err.message);
+      failed(item.id, format, err.message);
     } finally {
       submitting.delete(k);
       refresh(item.id);
@@ -155,30 +182,40 @@ function createResolutions() {
     save.setAttribute("aria-label", save.title);
     save.append(...link.childNodes);
     link.replaceWith(save);
-    const pending = factor => submitting.has(key(item.id, factor)) || busy(copy(item, factor));
-    const allowed = factor => item.width * item.height * factor ** 2 <= 8192 ** 2 &&
-      Math.max(item.width, item.height) * factor <= 16384;
+    const pending = format => submitting.has(key(item.id, format)) || busy(copy(item, format));
     function menuFor(trigger, saving) {
       const menu = el("div", "result-menu size-menu");
-      // The edit toolbar hides during selections, but header downloads stay available.
       (trigger.closest("#editorFiles") || group).append(menu);
       bindResultMenu(trigger, menu, () => {
         menu.replaceChildren();
-        for (const factor of [1, 2, 4]) {
-          const file = copy(item, factor);
-          const name = factor === 1 ? "Original" : factor + "×";
+        let section;
+        for (const format of [ORIGINAL, ...UPSCALE_FORMATS]) {
+          const {upscale_mode:mode, factor} = format;
+          const file = copy(item, format);
           const ready = !!file?.image_url;
-          const blocked = !ready && !allowed(factor);
-          const label = blocked ? name + " · Too large"
+          if (mode === "legacy" && !ready) continue;
+          const method = UPSCALE_METHODS[mode];
+          if (mode !== section) {
+            section = mode;
+            const heading = el("div", "size-heading", method.label);
+            heading.append(el("small", "", method.hint));
+            menu.append(heading);
+          }
+          const name = factor === 1 ? "Original" : factor + "×";
+          const blocked = !ready && upscaleLimit(item, format);
+          const waiting = pending(format);
+          const label = blocked ? name + " · " + blocked
             : ready ? (saving ? "Download " : file === current(item) ? "Viewing " : "View ") + name
-            : pending(factor) ? (saving && !downloads.has(key(item.id, factor)) ? "Download " + name + " when ready" : "Preparing " + name)
-            : "Upscale " + name + (saving ? " & download" : "");
+            : waiting ? (saving && !downloads.has(key(item.id, format)) ? "Save when ready · " : "Preparing ") + name
+            : (saving ? "Upscale & download " : "Upscale ") + name;
           const direct = saving && ready;
           const option = direct ? downloadLink(file) : el("button");
-          option.append(el("span", "", label), el("small", "", item.width * factor + " × " + item.height * factor));
+          const dimensions = item.width * factor + " × " + item.height * factor;
+          option.append(el("span", "", label), el("small", "", dimensions));
+          option.setAttribute("aria-label", [method?.label, label, dimensions].filter(Boolean).join(" · "));
           if (!direct) {
-            option.disabled = blocked || (pending(factor) && (!saving || downloads.has(key(item.id, factor))));
-            option.onclick = () => request(item, factor, saving);
+            option.disabled = !!blocked || (waiting && (!saving || downloads.has(key(item.id, format))));
+            option.onclick = () => request(item, format, saving);
           }
           menu.append(option);
         }
@@ -191,30 +228,30 @@ function createResolutions() {
     group.refresh = () => {
       const visible = current(item);
       if (image.getAttribute("src") !== visible.image_url) image.src = visible.image_url;
-      if (caption) caption.textContent = visible.width + " × " + visible.height;
-      const working = [2, 4].find(pending);
-      const ready = [2, 4].find(factor => copy(item, factor)?.image_url);
-      const preparing = [2, 4].find(factor => downloads.has(key(item.id, factor)));
-      save.title = preparing ? "Preparing " + preparing + "× PNG · Keep this tab open" : "Download PNG";
+      if (caption) caption.textContent = (visible === item ? "" : upscaleName(visible) + " · ") + visible.width + " × " + visible.height;
+      const working = UPSCALE_FORMATS.find(pending);
+      const preparing = UPSCALE_FORMATS.find(format => downloads.has(key(item.id, format)));
+      save.title = preparing ? "Preparing " + upscaleName(preparing) + " PNG · Keep this tab open" : "Download PNG";
       save.setAttribute("aria-label", save.title);
       save.setAttribute("aria-busy", String(!!preparing));
-      action.disabled = !!working || (!ready && !allowed(2));
+      action.disabled = !!working;
       if (working) {
         const job = copy(item, working);
         const {value, max} = job?.progress || {};
         const state = job?.status === "queued" ? "Queued" : "Upscaling";
-        action.textContent = state + " " + working + "×";
-        action.title = action.textContent + (max ? " · " + value + " of " + max + " tiles" : "");
+        action.textContent = state + " " + working.factor + "×";
+        const phase = job?.stages?.find(s => s.id === job.phase)?.label;
+        action.title = [upscaleName(working), phase, max && value + " / " + max].filter(Boolean).join(" · ");
       } else if (visible !== item) {
         action.textContent = "Compare " + visible.factor + "×";
-        action.title = "Compare with the original";
+        action.title = "Compare " + upscaleName(visible) + " with the original";
         action.onclick = () => imageActions.compare(visible);
       } else {
-        const retry = copy(item, 2)?.status === "error";
-        action.textContent = ready ? "View " + ready + "×" : retry ? "Retry 2×" : "Upscale 2×";
-        action.title = action.disabled ? "Exceeds the image size limit" : action.textContent + " · " +
-          item.width * (ready || 2) + " × " + item.height * (ready || 2);
-        action.onclick = () => request(item, ready || 2, false);
+        const file = copy(item, DEFAULT_UPSCALE);
+        action.disabled = !file?.image_url && !!upscaleLimit(item, DEFAULT_UPSCALE);
+        action.textContent = file?.image_url ? "View 2×" : file?.status === "error" ? "Retry 2×" : "Upscale 2×";
+        action.title = action.disabled ? "Exceeds the image size limit" : "Natural 2× · SwinIR · " + item.width*2 + " × " + item.height*2;
+        action.onclick = () => request(item, DEFAULT_UPSCALE, false);
       }
     };
     group.refresh();
@@ -401,7 +438,7 @@ function createImageActions() {
       const input = el("input");
       input.type = "radio";
       input.name = "image-action";
-      input.value = choice.value;
+      input.value = choice.key ?? choice.value;
       input.disabled = !!choice.disabled;
       input.checked = selected === choice;
       input.onchange = () => {
@@ -501,16 +538,17 @@ function createImageActions() {
         submit: count => submit("variations", item, parent, {count})
       }));
     }
-    if (!galleryItems.get(item.id)?.image_url) button("Upscale", "Enlarge with Real-ESRGAN", () => choose({
+    if (!galleryItems.get(item.id)?.image_url) button("Upscale", "Enlarge with SwinIR or Ideogram", () => choose({
       title: "Upscale",
-      description: "Original · " + dims(width, height) + " px. Compare the two images when the upscale finishes.",
-      choices: [2, 4].map(value => {
-        const w = width * value, h = height * value;
-        const disabled = w * h > 8192 ** 2 || Math.max(w, h) > 16384;
-        return {value, disabled, label: value + "× · " + dims(w, h) + (disabled ? " · exceeds size limit" : " px")};
+      description: "Natural preserves texture with SwinIR. Creative uses Ideogram and may change details.",
+      choices: UPSCALE_FORMATS.filter(f => f.upscale_mode !== "legacy").map(format => {
+        const reason = upscaleLimit(item, format);
+        const size = dims(width * format.factor, height * format.factor);
+        return {key: format.upscale_mode + "-" + format.factor, value: format,
+          disabled: !!reason, label: upscaleName(format) + " · " + (reason || size + " px")};
       }),
-      confirm: factor => "Upscale " + factor + "×",
-      submit: factor => submit("upscale", item, parent, {factor})
+      confirm: format => "Upscale · " + upscaleName(format),
+      submit: format => submit("upscale", item, parent, format)
     }));
     const extend = button("Expand", "Extend the canvas around the image or selected rectangle", () => {
       try {
@@ -702,7 +740,7 @@ function createImageActions() {
     before.src = referenceUrl(item.init_image);
     after.src = item.image_url;
     $("compareBefore").textContent = "Original · " + dims(item.width/item.factor, item.height/item.factor);
-    $("compareAfter").textContent = item.factor + "× · " + dims(item.width, item.height);
+    $("compareAfter").textContent = upscaleName(item) + " · " + dims(item.width, item.height);
     viewer.showModal();
     redraw();
   }

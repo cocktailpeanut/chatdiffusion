@@ -257,7 +257,9 @@
   .resolution-actions > button:first-child { padding-right: 4px; }
   .resolution-actions > button.size-picker { padding-inline: 3px; min-width: 24px; }
   .size-picker svg { width: 14px; height: 14px; }
-  .size-menu { max-width: calc(100vw - 16px); }
+  .size-menu { width: max-content; max-width: calc(100vw - 16px); max-height: min(500px, 80dvh); overflow-y: auto; }
+  .size-heading { margin: 4px 3px 1px; padding: 7px 7px 2px; border-top: 1px solid var(--text-faint); font-size: 13px; font-weight: 600; text-align: left; white-space: normal; }
+  .size-heading small { display: block; font-size: 12px; margin-top: 2px; }
   .result-menu.size-menu :is(button,a.download) { justify-content: space-between; gap: 16px; white-space: nowrap; }
   .size-menu small { color: var(--text-dim); font-variant-numeric: tabular-nums; font-weight: 400; }
   @container (max-width: 580px) {
@@ -1401,7 +1403,7 @@ library.addEventListener("keydown", e => {
 syncLibrary();
 
 // ---------- health + version handshake ----------
-const PAGE_BUILD = "52";
+const PAGE_BUILD = "53";
 async function checkHealth() {
   try {
     const h = await (await fetch("/api/health", {cache:"no-store"})).json();
@@ -2180,7 +2182,7 @@ function appendSavedTurn(turns, item, parent) {
   trace.hidden = true;
   {
     const method = item.meta?.variation_of ? "Variation" : {edit: "Edited source image", selection: "Edited selected area",
-      expand: item.selection_bounds ? "Expanded selection" : "Expanded canvas", upscale: "Real-ESRGAN · " + item.factor + "×",
+      expand: item.selection_bounds ? "Expanded selection" : "Expanded canvas", upscale: upscaleName(item),
       compose: "Created from references", recreate: "Recreated scene from reference"}[item.edit_method] || "Image rendered";
     const dimensions = item.width && item.height ? " · " + item.width + " × " + item.height : "";
     const level = freedomOptions.find(o => o.value === item.creative_freedom);
@@ -2422,7 +2424,8 @@ const {enqueue: queueRequest, poll} = createJobQueue({
 });
 
 function enqueue(route, payload) {
-  const settings = ["branch", "upscale"].includes(route) ? {} : effortControls.settings();
+  const settings = route === "branch" || (route === "upscale" && payload.upscale_mode !== "creative")
+    ? {} : effortControls.settings();
   return queueRequest(route, {...settings, ...payload});
 }
 

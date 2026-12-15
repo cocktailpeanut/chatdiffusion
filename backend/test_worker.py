@@ -207,22 +207,20 @@ class RecoveryTests(unittest.TestCase):
         create.update(width=672, height=384)
         self.assertNotIn("retry", describe_failure(create, MemoryError(), self.root))
 
-    def test_2x_uses_smaller_model_inputs_and_stitches_odd_edges(self):
+    def test_native_upscales_stitch_odd_edges_without_resampling(self):
         source = Image.radial_gradient("L").resize((403, 321)).convert("RGB")
-        peaks = {}
         for factor in (2, 4):
             areas = []
             progress = Mock()
 
             def render(crop):
                 areas.append(crop.width * crop.height)
-                return crop.resize((crop.width * 4, crop.height * 4), Image.Resampling.NEAREST)
+                return crop.resize((crop.width * factor, crop.height * factor), Image.Resampling.NEAREST)
 
             tiled = image_actions.upscale_tiles(source, factor, render, progress)
-            peaks[factor] = max(areas)
+            self.assertGreater(len(areas), 1)
+            self.assertLess(max(areas), source.width * source.height)
             progress.assert_called_with(len(areas), len(areas))
-            expected = render(source)
-            if factor == 2:
-                expected = expected.resize((806, 642), Image.Resampling.LANCZOS)
-            self.assertEqual(tiled, expected)
-        self.assertLess(peaks[2], peaks[4])
+            self.assertEqual(tiled, render(source))
+        with self.assertRaisesRegex(ValueError, "tile dimensions"):
+            image_actions.upscale_tiles(source, 2, lambda crop: crop, Mock())

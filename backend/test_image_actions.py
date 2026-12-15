@@ -79,10 +79,55 @@ class ImageActionsTests(unittest.TestCase):
             self.assertEqual(job["init_image"], self.file.name)
             self.assertEqual(job["meta"]["parent"], self.id)
             self.assertEqual(job["width"], 1612)
+            self.assertEqual(job["upscale_mode"], "natural")
+            self.assertEqual(job["engine"], "swinir")
             self.assertNotIn("seed", job)
         for model in (self.root / "missing", self.file):
-            with patch.object(actions, "MODEL", model), self.assertRaisesRegex(ValueError, "Real-ESRGAN"):
+            with patch.object(actions, "natural_model", return_value=model), self.assertRaisesRegex(ValueError, "SwinIR"):
                 self.request("/upscale", factor=2)
+
+    def test_upscale_routes_require_only_the_selected_weights(self):
+        with patch.object(actions, "upscale_ready", side_effect=lambda f: f == 4):
+            self.assertEqual(self.post("/upscale", image_id=self.id, factor=2)[0], 400)
+            code, result = self.post("/upscale", image_id=self.id, factor=4, upscale_mode="natural")
+            self.assertEqual(code, 200)
+            self.assertEqual(result["item"]["engine"], "swinir")
+            code, result = self.post("/upscale", image_id=self.id, factor=2, upscale_mode="creative", effort="fast")
+        self.assertEqual(code, 200)
+        item = result["item"]
+        self.assertEqual((item["engine"], item["upscale_mode"], item["factor"]), ("ideogram4.6", "creative", 2))
+        self.assertEqual(item["effort"], "fast")
+        self.assertIn("seed", item)
+        self.assertNotIn("prepare_instruction", [s["id"] for s in item["stages"]])
+        for value in ("legacy", "typo", None, [], False):
+            self.assertEqual(self.post("/upscale", image_id=self.id, factor=2, upscale_mode=value)[0], 400)
+        with patch.object(engine46, "available", return_value=False), self.assertRaisesRegex(ValueError, "Ideogram"):
+            self.request("/upscale", factor=2, upscale_mode="creative")
+
+    def test_creative_render_keeps_requested_canvas_and_metadata(self):
+        with patch.object(engine46, "available", return_value=True):
+            settings, = self.request("/upscale", factor=2, upscale_mode="creative")
+        job = dict(settings, id="e"*12, status="running", selection=None, requested_freedom="low")
+        with patch.object(server, "OUTPUT_DIR", str(self.root)), patch.object(server, "jobs", {}), \
+                patch.object(engine46, "generate", return_value=json.loads(actions.CREATIVE_UPSCALE)) as generate:
+            result = server.render_job(job, Mock(), Mock(), Mock())
+        call = generate.call_args.kwargs
+        self.assertEqual((call["width"], call["height"], call["upscale_factor"]), (806, 1058, 2))
+        self.assertEqual(call["init_image"], str(self.file))
+        self.assertEqual((result["action"], result["upscale_mode"], result["factor"]), ("upscale", "creative", 2))
+        self.assertFalse(actions.can_vary(dict(result, engine="ideogram4.6")))
+
+    def test_creative_grid_and_output_limits(self):
+        self.assertEqual(engine46.upscale_reference_size((672, 896), 2), (384, 512))
+        self.assertEqual(engine46.upscale_reference_size((256, 512), 2), (256, 512))
+        for grid in [(800, 1056), (4096, 4096), (512, 3072), (256, 256)]:
+            w, h = engine46.upscale_reference_size(grid, 4)
+            self.assertEqual((w % 32, h % 32), (0, 0))
+            self.assertTrue(256 <= min(w, h) <= max(w, h) <= 1536)
+        for size in [(1200, 1200), (1200, 150), (60, 60)]:
+            actions.upscale_size(size, 4, "natural")
+            with self.assertRaisesRegex(ValueError, "Creative"):
+                actions.upscale_size(size, 4, "creative")
 
     def test_expand_exact_margin_crop_on_off_grid_result(self):
         m = dict(left=23, top=32, right=94, bottom=0)

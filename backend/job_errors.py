@@ -41,7 +41,7 @@ def _smaller_retry(job, output_dir):
         from PIL import Image
 
         with Image.open(root / base) as image:
-            w, h = image_actions.upscale_size(image.size, 2)
+            w, h = image_actions.upscale_size(image.size, 2, job.get("upscale_mode", "natural"))
         return dict(width=w, height=h, changes={"factor": 2})
     if job.get("edit_method") == "edit" and job.get("edit_size") != "small":
         w, h = engine46.canvas(root / base, "small")

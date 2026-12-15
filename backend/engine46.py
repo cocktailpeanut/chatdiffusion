@@ -131,9 +131,26 @@ def render_grid(w, h):
     return w // 32 * 32, h // 32 * 32
 
 
-def reference_plan(primary, extras, grid, *, compose=False, style=None, expansion=False):
+def upscale_reference_size(grid, factor):
+    """Match the render aspect on the 32px grid, near the original resolution."""
+    w, h = grid
+    units = math.gcd(w // 32, h // 32)
+    dx, dy = w // units, h // units
+    # For example, 336×448 fits 384×512 without letterboxing. For arbitrary
+    # ratios that cannot fit the reference budget, round the axes separately.
+    minimum = math.ceil(256 / min(dx, dy))
+    maximum = min(1536 // max(dx, dy), math.isqrt((768 * 1024) // (dx * dy)))
+    if minimum <= maximum:
+        count = min(maximum, max(minimum, round(units / factor)))
+        return dx * count, dy * count
+    return canvas_size(w / factor, h / factor, "source")
+
+
+def reference_plan(primary, extras, grid, *, compose=False, style=None, expansion=False, upscale_factor=None):
     """The renderer and retry planner must count exactly the same inputs."""
-    if expansion:
+    if upscale_factor:
+        size = upscale_reference_size(grid, upscale_factor)
+    elif expansion:
         size = canvas_size(*primary.size, "source")
     else:
         size = canvas(primary) if compose or style is not None else grid
@@ -148,11 +165,12 @@ def reference_plan(primary, extras, grid, *, compose=False, style=None, expansio
 def generate(*, prompt, width, height, seed, output_path, on_progress, on_phase, init_image=None,
              reference_images=(), lora=None, history=None, selection=None, session=None, compose=False,
              freedom=creative_freedom.DEFAULT, style_reference=None, expansion=None, steps=12,
-             effort="auto", backend="comfy"):
+             effort="auto", backend="comfy", upscale_factor=None):
     request = dict(prompt=prompt, reference=init_image, extra_references=reference_images, history=history, output=output_path, lora=lora,
                    width=width, height=height, seed=seed, selection=selection, compose=compose,
                    creative_freedom=freedom, style_reference=style_reference, expansion=expansion,
-                   steps=steps, effort=effort, backend=backend, keep_alive=session is not None)
+                   steps=steps, effort=effort, backend=backend, upscale_factor=upscale_factor,
+                   keep_alive=session is not None)
     return (session or InferenceSession()).request(request, on_progress=on_progress, on_phase=on_phase)
 
 
@@ -240,7 +258,8 @@ def render(request, budget, state, phase, progress):
     expansion = request.get("expansion")
     selected = request.get("selection") is not None and not expansion
     style = request.get("style_reference")
-    compose = request.get("compose") or style is not None
+    upscale_factor = request.get("upscale_factor")
+    compose = request.get("compose") or style is not None or bool(upscale_factor)
     if request.get("reference"):
         primary = request["reference"]
         if expansion:
@@ -258,10 +277,13 @@ def render(request, budget, state, phase, progress):
             width, height = canvas_size(*primary.size, "standard")
         width, height = render_grid(width, height)
         references = reference_plan(primary, request.get("extra_references", ()), (width, height),
-                                    compose=compose, style=style, expansion=expansion)
+                                    compose=compose, style=style, expansion=expansion, upscale_factor=upscale_factor)
         check_edit_tokens([size for _, size in references], budget, (width, height))
-        images = {f"image{i}": load_reference(path, size, stretch=i == 1 and not compose and (selected or base_size != size))
-                  for i, (path, size) in enumerate(references, 1)}
+        # Never introduce padding into an upscale. The output is resized back
+        # to the exact requested dimensions after sampling on the grid.
+        for i, (path, size) in enumerate(references, 1):
+            stretch = i == 1 and (bool(upscale_factor) or (not compose and (selected or base_size != size)))
+            images[f"image{i}"] = load_reference(path, size, stretch=stretch)
 
     def release():
         mm.unload_all_models()
