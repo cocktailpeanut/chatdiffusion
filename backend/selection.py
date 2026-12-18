@@ -47,18 +47,37 @@ def rectangle_bounds(selection, size):
 
 
 def context_box(bounds, size):
-    # Include nearby edges and lighting, shifting the crop inward at borders.
+    """Keep the edit prominent. At an image edge, clip the margin instead
+    of shifting the crop's center onto a different part of the scene.
+    """
     x, y, right, bottom = bounds
-    margin = max(48, max(right - x, bottom - y) // 2)
+    margin = max(24, max(right - x, bottom - y) // 5)
+    return (max(0, x - margin), max(0, y - margin),
+            min(size[0], right + margin), min(size[1], bottom + margin))
 
-    def span(start, end, limit):
-        length = min(limit, end - start + 2 * margin)
-        start = max(0, min(limit - length, start - margin))
-        return start, start + length
 
-    left, right = span(x, right, size[0])
-    top, bottom = span(y, bottom, size[1])
-    return left, top, right, bottom
+def _mask_in_crop(crop, bounds, mask):
+    """Use the same source-pixel alignment for sampling and seam blending."""
+    left, top, right, bottom = crop
+    x, y, r, b = bounds
+    region = Image.new("L", (right - left, bottom - top))
+    if mask is None:
+        region.paste(255, (x - left, y - top, r - left, b - top))
+    else:
+        region.paste(mask, (x - left, y - top))
+    return region
+
+
+def sampling_mask(crop, bounds, mask, latent_size):
+    """Map painted source pixels onto the sampler grid, including thin strokes."""
+    import numpy as np
+    import torch
+    from torch.nn.functional import adaptive_max_pool2d
+
+    # A latent cell can cover many source pixels. Bilinear downsampling
+    # can miss a stroke entirely. The exact mask is reapplied after decoding.
+    pixels = torch.from_numpy(np.array(_mask_in_crop(crop, bounds, mask))).float().div_(255)
+    return adaptive_max_pool2d(pixels[None], latent_size)
 
 
 def composite(source, rendered, crop, bounds, mask):
@@ -72,8 +91,7 @@ def composite(source, rendered, crop, bounds, mask):
     radius = min(8, min(patch.size) // 24)
     if radius:
         # Extend only up to real image edges, where there is no seam to hide.
-        padded = Image.new("L", (r - left, b - top))
-        padded.paste(mask, (x - left, y - top))
+        padded = _mask_in_crop(crop, bounds, mask)
         soft = padded.filter(ImageFilter.GaussianBlur(radius)).crop(
             (x - left, y - top, right - left, bottom - top))
         mask = ImageChops.multiply(mask, soft)

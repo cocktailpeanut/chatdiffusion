@@ -7,53 +7,204 @@ const read = file => readFileSync(new URL("../public/" + file, import.meta.url),
 const state = {};
 runInNewContext(read("conversation-state.js"), state);
 
-test("upscale history keeps each method and size independent, including old files", () => {
-  const ui = {
-    document:{querySelectorAll:()=>[]}, CSS:{escape:id=>id}, dialog:{open:true}, $:()=>({})
-  };
+test("the Branch option is per action and uses the active chat for inherited images", () => {
+  const ui = {openThreadId:"child", gallery:{active:false}, icon:name=>name,
+    galleryItems:new Map([["child", {action:"branch"}], ["photo", {image_url:"photo.png"}]]),
+    chainOf:()=>[{id:"original"}]};
+  runInNewContext(read("image-actions.js"), ui);
+  const button = {setAttribute(key, value){this[key]=value}, getAttribute(key){return this[key]}, replaceChildren(){}};
+  const option = ui.createBranchOption(button);
+  option.reset("photo");
+  assert.equal(button.hidden, true);
+  option.available = true;
+  assert.equal(button.hidden, false);
+  assert.equal(option.origin, undefined);
+  button.onclick();
+  assert.equal(option.origin, "child");
+  option.reset("photo");
+  assert.equal(option.origin, undefined);
+  ui.gallery.active = true;
+  option.reset("photo", true);
+  assert.equal(option.origin, "original");
+  option.reset("unsent-upload");
+  assert.equal(button.hidden, true);
+  assert.equal(option.origin, undefined);
+});
+
+test("retry a branched image job under the existing branch with its original inputs", () => {
+  const ui = {structuredClone};
+  const saved = runInNewContext(read("image-actions.js") + "\nretryRequests", ui);
+  for (const route of ["edit", "expand"]) {
+    const payload = {image_id:"source", parent:"source", branch_origin:"chat",
+      selection:{x:10, y:4, width:330, height:340}, message:"Add flowers"};
+    const item = {id:"job", meta:{parent:"branch"}, seed:71};
+    ui.rememberRequest(item, route, payload);
+    const {request} = saved.get(item.id);
+    assert.equal(request.parent, "branch");
+    assert.equal("branch_origin" in request, false);
+    assert.equal(payload.branch_origin, "chat");
+    assert.deepEqual(request.selection, payload.selection);
+    assert.equal(request.message, payload.message);
+    if (route === "edit") assert.equal(request.seed, item.seed);
+  }
+});
+
+test("upscale turns keep their original pixels, chat history and independent download entries", () => {
+  const original = {id:"original", created:1, width:1200, height:1100};
+  const items = new Map([[original.id,original]]);
+  const conversation = state.createConversationState(items, new Map());
+  const ui = {conversation, document:{querySelectorAll:()=>[]}, CSS:{escape:id=>id}};
   runInNewContext(read("image-actions.js"), ui);
   const sizes = ui.createResolutions();
-  const original = {id:"abcdef123456", width:1200, height:1100};
-  function copy(id, mode, factor, status) {
-    return {id, action:"upscale", init_image:original.id+".png", meta:{parent:original.id},
-      upscale_mode:mode, factor, status, image_url:status==="done" ? id+".png" : undefined};
+  function add(id, mode, factor, parent) {
+    const item = {id, action:"upscale", init_image:"original.png", created:items.size+1,
+      meta:{parent}, upscale_mode:mode, factor, status:"done", image_url:id+".png"};
+    items.set(id,item);
+    sizes.update(item);
+    return item;
   }
-  sizes.update(copy("old", undefined, 2, "done"));
-  assert.equal(sizes.current(original), original);
-  for (const [mode, factor] of [["natural",2], ["creative",2], ["natural",4]]) {
-    const id = mode+factor;
-    sizes.update(copy(id, mode, factor, "queued"));
-    sizes.update(copy(id, mode, factor, "done"));
-    assert.equal(sizes.current(original).id,id);
+  const legacy = add("old", undefined, 2, "original");
+  const natural = add("new", "natural", 2, "old");
+  const creative = add("detail", "creative", 2, "new");
+  const large = add("large", "natural", 4, "detail");
+  const chain = conversation.chainOf("original");
+  assert.equal(conversation.buildChains().length, 1);
+  assert.deepEqual(Array.from(conversation.threadBranch(chain).path, item => item.id),
+    ["original","old","new","detail","large"]);
+  assert.equal(conversation.continuation("original","detail"), "detail");
+  assert.equal(conversation.continuation("original",null), "large");
+  for (const file of [legacy, natural, creative, large]) {
+    assert.equal(sizes.lookup("original/original",file),file);
   }
-  sizes.update(copy("oldest",undefined,4,"done"));
-  assert.equal(sizes.current(original).id,"natural4");
-  assert.equal(ui.upscaleName(copy("old",undefined,2,"done")), "Real-ESRGAN 2×");
+  items.set("branch",{id:"branch",action:"branch",meta:{parent:"original"},created:6});
+  const branched = add("inherited", "natural", 2, "branch");
+  assert.equal(sizes.lookup("branch/original",natural),branched);
+  assert.equal(sizes.lookup("original/original",natural),natural);
+  assert.equal(ui.upscaleName(legacy), "Real-ESRGAN 2×");
   assert.equal(ui.upscaleLimit(original,{factor:4,upscale_mode:"creative"}),"Too large");
   assert.equal(ui.upscaleLimit(original,{factor:4,upscale_mode:"natural"}),"");
 });
 
-test("only server actions create buttons and carried proposals show the original text", () => {
-  const reply = "Apply changes. Which image did you mean?";
-  assert.equal(state.replyButtons({reply}).length, 0);
-  assert.equal(state.replyButtons({reply, suggested_actions:[{type:"unknown"}]}).length, 0);
-  const [edit] = state.replyButtons({reply, suggested_actions:[{type:"edit", instruction:"Warm the light."}]});
-  assert.equal(edit.label, "Apply changes");
-  assert.equal(edit.preview, "Warm the light.");
-  assert.equal(edit.request.accept_offer, true);
-  assert.equal(edit.request.mode, "edit");
-  const [generate] = state.replyButtons({reply, suggested_actions:[{type:"generate", instruction:reply}]});
-  assert.equal(generate.request.mode, "generate");
-  assert.equal(generate.preview, null);
+test("the single Upscale button only opens choices and queues the chosen method and size", async () => {
+  const item = {id:"original", width:672, height:384, image_url:"original.png"};
+  const requests = [];
+  const el = tag => ({
+    tag, dataset:{}, childNodes:[], closest:() => null, replaceWith() {},
+    append(...nodes) { this.childNodes.push(...nodes); },
+    replaceChildren() { this.childNodes = []; },
+    setAttribute(key, value) { this[key] = value; },
+    addEventListener(type, handler) { this[type] = handler; }
+  });
+  const ui = {
+    el, icon:el, document:{querySelectorAll:()=>[]}, CSS:{escape:id=>id}, requestAnimationFrame() {},
+    conversation:{continuation:()=>"tip"}, navigation:0, editTarget:null, latestId:"tip", draftKey:null,
+    gallery:{active:false}, dialog:{open:false}, openJob() {},
+    enqueue(route, payload) { requests.push({route, ...payload}); return {id:"job"}; }
+  };
+  runInNewContext(read("image-actions.js"), ui);
+  const row = el("div");
+  ui.createResolutions().mount(item, row, "chat");
+  const buttons = node => node.childNodes.filter(child => child.tag === "button");
+  const triggers = buttons(row.childNodes[0]);
+  assert.equal(triggers.length, 1);
+  const [trigger] = triggers;
+  assert.equal(trigger.onclick, undefined);
+  const menu = trigger.popoverTargetElement;
+  menu.beforetoggle({newState:"open"});
+  const options = buttons(menu);
+  assert.equal(options.length, 4);
+  assert.deepEqual(requests, []);
+  await options.find(option => option["aria-label"].startsWith("Creative · Upscale 4×")).onclick();
+  assert.deepEqual(requests, [{route:"upscale", image_id:"original", parent:"tip", upscale_mode:"creative", factor:4}]);
 });
 
-test("thumbnail actions bind the file ID independently from the button label", () => {
-  const ids = ["c".repeat(12), "b".repeat(12)];
-  const buttons = state.replyButtons({suggested_actions:ids.map(image_id => ({type:"select_image", image_id}))});
-  assert.equal(buttons[1].label, "Image 2");
-  assert.equal(buttons[1].thumbnail, ids[1] + ".png");
-  assert.equal(buttons[1].request.choice_id, ids[1]);
-  assert.equal(buttons[1].request.mode, "auto");
+test("selected results show their own preview through a failed load and retry, history stays lazy", () => {
+  class Image {
+    style = {};
+    remove() { this.parentNode = null; }
+  }
+  const ui = {
+    Image, el:() => ({}), thumbnailUrl:item => item.image_url + "&thumbnail=1",
+    canvasButton:image => ({image, append(preview) { this.preview = preview; preview.parentNode = this; }})
+  };
+  runInNewContext(read("image-actions.js"), ui);
+  const item = {id:"second", image_url:"/api/image?path=second.png", width:2688, height:1536};
+  const {frame, retry} = ui.resultImage(item, "Edit", "parent", true);
+  assert.equal(frame.image.loading, "eager");
+  assert.equal(frame.image.fetchPriority, "high");
+  assert.equal(frame.preview.src, item.image_url + "&thumbnail=1");
+  frame.image.onerror();
+  assert.equal(frame.hidden, false);
+  assert.equal(retry.hidden, false);
+  assert.equal(frame.preview.parentNode, frame);
+  retry.onclick();
+  assert.equal(frame.image.src, item.image_url);
+  assert.equal(retry.hidden, true);
+  frame.image.onload();
+  assert.equal(frame.preview.parentNode, null);
+
+  const missing = ui.resultImage(item, "Edit", "parent", true);
+  missing.frame.image.onerror();
+  missing.frame.preview.onerror();
+  assert.equal(missing.frame.hidden, true);
+  assert.equal(missing.retry.hidden, false);
+  const older = ui.resultImage(item, "Edit", "parent", false);
+  assert.equal(older.frame.image.loading, "lazy");
+  assert.equal(older.frame.preview, undefined);
+});
+
+test("image viewer closes on empty margins but ignores pixels, controls and drags", () => {
+  const handlers = {};
+  const dialog = {
+    addEventListener(type, handler) { handlers[type] = handler; },
+    querySelector: () => null
+  };
+  const image = {
+    naturalWidth:400, naturalHeight:800, addEventListener() {},
+    getBoundingClientRect: () => ({left:20, top:60, width:800, height:600})
+  };
+  const viewport = {addEventListener() {}};
+  const elements = {editorViewport:viewport, editorImage:image, editorFiles:{}};
+  let closed = 0;
+  const ui = {$:id => elements[id], ResizeObserver:class { observe() {} }, closeEditor:() => closed++};
+  runInNewContext(read("image-actions.js"), ui);
+  ui.createImageViewer(dialog);
+  const point = (target, clientX, clientY) => ({target, clientX, clientY, isPrimary:true, button:0});
+  function clicksOutside(down, up = down) {
+    const before = closed;
+    handlers.pointerdown(down);
+    handlers.click(up);
+    return closed > before;
+  }
+  const margin = point(image, 120, 360);
+  const center = point(image, 420, 360);
+  assert.equal(clicksOutside(margin), true);
+  assert.equal(clicksOutside(center), false);
+  assert.equal(clicksOutside(point(image, 271, 360), point(image, 269, 360)), false);
+  assert.equal(clicksOutside(margin, point(image, 150, 360)), false);
+  assert.equal(clicksOutside(center, point(viewport, 420, 360)), false);
+  assert.equal(clicksOutside(point(elements.editorFiles, 30, 10)), false);
+  assert.equal(clicksOutside(point(dialog, 8, 100)), true);
+  assert.equal(clicksOutside(point(viewport, 50, 300)), true);
+  image.naturalWidth = 1600;
+  assert.equal(clicksOutside(point(image, 420, 90)), true);
+  assert.equal(clicksOutside(margin), false);
+});
+
+test("sidebar follows the running upscale, queued work and then the last unread result", () => {
+  const ready = new Set();
+  const first = {id:"first",action:"upscale",status:"running"};
+  const next = {id:"second",action:"upscale",status:"queued"};
+  const chain = [first, next];
+  assert.deepEqual({...state.chainActivity(chain,ready)}, {job:first, waiting:1});
+  first.status = "done";
+  ready.add(first.id);
+  assert.equal(state.chainActivity(chain,ready).job, next);
+  next.status = "done";
+  ready.add(next.id);
+  assert.equal(state.chainActivity(chain,ready).job, next);
+  ready.clear();
+  assert.deepEqual({...state.chainActivity(chain,ready)}, {job:undefined,waiting:0});
 });
 
 test("the local page and all of its classic scripts parse in one scope", () => {
@@ -110,11 +261,26 @@ test("queued followups wait for the actual canvas, even after an intervening rep
     ["failed", {id:"failed", status:"error", meta:{parent:"turn"}}]
   ]);
   const target = () => state.conversationTarget(items, "failed");
-  assert.deepEqual({...target()}, {parentId:"turn", base:null, pending:true});
+  assert.deepEqual({...target()}, {parentId:"turn", base:null, pending:true, pointed:false});
   items.set("turn", {id:"turn", status:"done", action:"chat", canvas:"upload"});
-  assert.deepEqual({...target()}, {parentId:"turn", base:"upload", pending:false});
+  assert.deepEqual({...target()}, {parentId:"turn", base:"upload", pending:false, pointed:false});
   items.set("turn", {id:"turn", status:"done", action:"chat", canvas:null, meta:{parent:"image"}});
   assert.equal(target().base, null);
+});
+
+test("only a branch made on a picture ties the next message to that picture", () => {
+  const items = new Map([
+    ["image", {id:"image", status:"done", canvas:"image", image_url:"/image/image.png"}],
+    ["reply", {id:"reply", status:"done", action:"chat", canvas:"image", meta:{parent:"image"}}],
+    ["onImage", {id:"onImage", status:"done", action:"branch", canvas:"image", meta:{source:"image", side:"assistant", parent:"image"}}],
+    ["onReply", {id:"onReply", status:"done", action:"branch", canvas:"image", meta:{source:"reply", side:"assistant", parent:"reply"}}],
+    ["revise", {id:"revise", status:"done", action:"branch", canvas:null, meta:{source:"image", side:"user", parent:null}}],
+    ["next", {id:"next", status:"done", action:"chat", canvas:"image", meta:{parent:"onImage"}}]
+  ]);
+  const pointed = id => state.conversationTarget(items, id).pointed;
+  assert.equal(pointed("onImage"), true);
+  assert.equal(state.conversationTarget(items, "onImage").base, "image");
+  for (const id of ["image", "reply", "onReply", "revise", "next", "missing"]) assert.equal(pointed(id), false, id);
 });
 
 test("only followups with new images wait for numbering, and a resolved canvas counts toward the limit", () => {
@@ -130,7 +296,7 @@ test("only followups with new images wait for numbering, and a resolved canvas c
 test("background rendering keeps the exact draft parent until the user navigates", () => {
   const items = new Map([["start", {id:"start", created:1}]]);
   const drafts = new Map();
-  const tree = state.createConversationState(items, item => item.upscaledFrom, drafts);
+  const tree = state.createConversationState(items, drafts);
   tree.select("start", [items.get("start")]);
   items.set("next", {id:"next", created:2, meta:{parent:"start"}});
   const chain = tree.chainOf("start");
@@ -143,15 +309,28 @@ test("background rendering keeps the exact draft parent until the user navigates
   assert.deepEqual(Array.from(tree.inheritedTurns(items.get("branch")), item => item.id), ["start"]);
 });
 
+test("seed entry is optional for generation and exact for an individual variation", () => {
+  assert.equal(state.parseSeed(" "), undefined);
+  assert.equal(state.parseSeed("0"), 0);
+  assert.equal(state.parseSeed(" 234623407362418 "), 234623407362418);
+  assert.equal(state.parseSeed(String(Number.MAX_SAFE_INTEGER)), Number.MAX_SAFE_INTEGER);
+  assert.throws(() => state.parseSeed("", true), /seed/);
+  for (const input of ["1.3", "-3", "1e3", "9,000", "abc", "9007199254740992"]) {
+    assert.throws(() => state.parseSeed(input), /seed/);
+  }
+});
+
 test("successful sends consume only unchanged fields and quick actions preserve the draft", () => {
   const draft = {text:"request", attachments:[{id:"a"}], mode:"generate", layout:null,
-    edit_size:"small", lora:"test.safetensors"};
+    edit_size:"small", lora:"test.safetensors", seed:"0"};
   assert.equal(state.remainingDraft(draft, null), draft);
   const consumed = state.remainingDraft(draft, draft);
   assert.equal(consumed.mode, "auto");
   assert.equal(consumed.attachments.length, 0);
   assert.equal(consumed.text, "");
   assert.equal(consumed.edit_size, "original");
+  assert.equal(consumed.seed, undefined);
+  assert.equal(state.remainingDraft({...draft, seed:"41"}, draft).seed, "41");
   const updated = {...draft, text:"next", attachments:[{id:"b"}], mode:"edit", layout:{}};
   assert.deepEqual({...state.remainingDraft(updated, draft)}, updated);
   const changedAdapter = state.remainingDraft({...draft, lora:"another.safetensors"}, draft);
@@ -181,6 +360,21 @@ function queueFor(responses) {
   return {...queue, paths, connected, delays, items};
 }
 const snapshot = (cursor, items, instance = "a") => ({cursor, items, instance});
+
+test("a missing result keeps its turn through a stale completion and can be restored", async () => {
+  const done = {id:"b", status:"done", action:"edit", image:"/image/b.png", canvas:"b", meta:{parent:"a"}};
+  const missing = {...done, image:null, image_missing:true, canvas:null};
+  const q = queueFor([snapshot(1,[done]), {items:[missing]},
+    {...snapshot(2,[]), history_required:true}, {items:[done]}]);
+  await q.poll();
+  const turn = q.items.get("b");
+  assert.equal(turn.meta.parent, "a");
+  assert.equal(turn.image_url, undefined);
+  assert.equal(turn.canvas, null);
+  await q.poll();
+  assert.equal(q.items.get("b").image_url, "/images/b");
+  assert.ok(!q.items.get("b").image_missing);
+});
 
 test("poll cadence is fast before the first token, slower for renders and idle libraries", async () => {
   const q = queueFor([

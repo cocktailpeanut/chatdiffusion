@@ -100,9 +100,14 @@
   .chain.active { background: var(--panel-2); }
   .cimg { display: grid; place-items: center; width: 38px; height: 38px; flex: none; color: var(--text-dim); background: var(--panel); border-radius: 3px; overflow: hidden; }
   .cimg img { width: 100%; height: 100%; min-height: 0; object-fit: cover; }
-  .chain .cmeta { min-width: 0; flex: 1; display: grid; gap: 2px; }
+  .chain .cmeta { min-width: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
   .chain .cmeta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chain .cmeta span:last-child { font-weight: 400; font-size: 12px; color: var(--text-faint); }
+  .chain .cmeta .icon { align-self: center; margin-left: 6px; width: 15px; height: 15px; stroke-width: 2; color: var(--text-faint); }
+  .chain .cmeta .running { color: var(--accent); stroke-width: 2.75; animation: job-spin .9s linear infinite; }
+  @keyframes job-spin { to { transform: rotate(1turn); } }
+  .chain .cmeta .job-state { grid-column: 1 / -1; font-weight: 400; font-size: 12px; color: var(--text-faint); }
+  .chain .cmeta .job-state.busy { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .chain .job-state.unread::before { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 5px 1px 0; background: var(--accent); border-radius: 50%; }
   .chain.active .cmeta span:first-child { font-weight: 600; }
   .lempty { font-size: 13px; color: var(--text-faint); padding: 18px 10px; }
   #workspace { flex: 1; min-width: 0; display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
@@ -195,14 +200,19 @@
   .reply code, .trace code { padding: 2px 4px; font-size: .9em; background: var(--panel-2); border-radius: 3px; }
   .reply pre { white-space: pre; overflow: auto; padding: 14px; font-size: .9em; background: var(--panel); border-radius: var(--radius); }
   .reply.streaming::after { content: ""; display: inline-block; width: 6px; height: 12px; margin-left: 5px; background: currentColor; }
+  .decision { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; font-size: 14px; color: var(--text-dim); }
+  .decision strong { color: var(--text); font-weight: 600; }
+  .decision img { width: 44px; height: 30px; object-fit: cover; border-radius: 4px; }
+  .decision .request { flex: 1 1 0; min-width: 8ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .decision.correct { align-items: flex-start; flex-direction: column; }
+  .decision.correct .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .decision.correct button.pick { padding: 0; line-height: 0; }
+  .decision.correct button.pick img { width: 76px; height: 50px; }
   .reply-actions { display: flex; align-items: center; gap: 6px; margin: 10px 0 0 -6px; flex-wrap: wrap; }
   .reply-actions button { color: var(--text-dim); padding: 5px 7px; }
   .reply-actions button:first-child:not(.copy) { color: var(--text); background: var(--panel); }
   .reply-actions button:has(img) { display: grid; }
   .reply-actions img { width: 72px; height: 58px; object-fit: contain; border-radius: 3px; }
-  .proposal-preview { margin-top: 12px; font-size: 14px; color: var(--text-dim); }
-  .proposal-preview summary { cursor: pointer; width: fit-content; }
-  .proposal-preview p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .errnote, [role=alert]:not(:empty), .upload-error:not(:empty) { color: var(--error); font-size: 14px; overflow-wrap: anywhere; margin: 8px 0; }
   details.process { margin-bottom: 12px; }
   details.process summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: var(--text-dim); }
@@ -233,15 +243,17 @@
   }
 
   .imgcard { width: 100%; max-width: max(310px,var(--image-width,100%)); container-type: inline-size; }
+  .imgcard .muted { margin: 0 0 10px; font-size: 14px; line-height: 1.5; color: var(--text-dim); }
   .frame { position: relative; max-width: var(--image-width,100%); border-radius: 4px; overflow: hidden; background: var(--panel); }
   .frame img { display: block; width: 100%; height: auto; object-fit: contain; }
+  .frame .result-preview { position: absolute; inset: 0; height: 100%; pointer-events: none; }
   .canvas-button { display: block; padding: 0; min-height: 0; cursor: zoom-in; }
   .frame.canvas-button { width: 100%; }
   .canvas-button:has(.sent-attachment) { max-width: 100%; }
   .result-bar, .image-files, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; }
   .result-bar { margin: 7px -7px 0; color: var(--text-dim); width: calc(100% + 14px); }
-  .result-bar :is(button,a.download) { padding: 5px 7px; color: inherit; }
-  .result-bar :is(button,a):hover, .result-bar .edit-action { color: var(--text); }
+  .result-bar button { padding: 5px 7px; color: inherit; }
+  .result-bar button:hover, .result-bar .edit-action { color: var(--text); }
   .result-bar .meta-toggle { font-size: 12px; font-weight: 400; color: var(--text-faint); font-variant-numeric: tabular-nums; }
   .result-bar .meta-toggle[aria-expanded=true] { color: var(--text); }
   .result-bar .meta-toggle { margin-left: auto; }
@@ -252,28 +264,27 @@
     color: var(--text); background: var(--bg); border: 1px solid var(--text-faint); border-radius: 5px;
   }
   .result-menu button, .result-menu a.download { display: flex; width: 100%; justify-content: flex-start; font-size: 14px; color: var(--text); }
-  .result-menu .compact-only { display: none; }
   .resolution-actions { display: inline-flex; align-items: center; white-space: nowrap; color: var(--text); }
-  .resolution-actions > button:first-child { padding-right: 4px; }
-  .resolution-actions > button.size-picker { padding-inline: 3px; min-width: 24px; }
+  .size-picker { gap: 4px; }
+  .size-picker[aria-expanded=true] { background: var(--panel-2); }
   .size-picker svg { width: 14px; height: 14px; }
-  .size-menu { width: max-content; max-width: calc(100vw - 16px); max-height: min(500px, 80dvh); overflow-y: auto; }
-  .size-heading { margin: 4px 3px 1px; padding: 7px 7px 2px; border-top: 1px solid var(--text-faint); font-size: 13px; font-weight: 600; text-align: left; white-space: normal; }
+  .size-menu { width: max-content; max-width: calc(100vw - 16px); max-height: min(500px, var(--menu-space, 80dvh)); overflow-y: auto; }
+  .size-heading { margin: 4px 3px 1px; padding: 7px 7px 2px; font-size: 13px; font-weight: 600; text-align: left; white-space: normal; }
+  .size-heading:not(:first-child) { border-top: 1px solid var(--text-faint); }
   .size-heading small { display: block; font-size: 12px; margin-top: 2px; }
   .result-menu.size-menu :is(button,a.download) { justify-content: space-between; gap: 16px; white-space: nowrap; }
   .size-menu small { color: var(--text-dim); font-variant-numeric: tabular-nums; font-weight: 400; }
   @container (max-width: 580px) {
     .result-bar .meta-toggle span { display: none; }
-    .result-bar > button[data-action="variations"] { display: none; }
-    .result-menu button.compact-only { display: flex; }
   }
   @container (max-width: 420px) {
-    .result-bar > .download span { display: none; }
     .result-bar > button { padding-inline: 5px; }
     .result-bar { gap: 1px; }
   }
+  @container (max-width: 360px) {
+    .result-bar :is(.edit-action, .expand-action, .branch-action) svg { display: none; }
+  }
   @container (max-width: 310px) {
-    .result-bar .edit-action svg { display: none; }
     .result-bar .more-button { width: 28px; }
   }
   .branch-picker { display: flex; align-items: center; gap: 3px; margin: -18px 0 24px; color: var(--text-dim); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -288,40 +299,72 @@
   /* One writing surface and a single tool row */
   .composer-wrap { flex-shrink: 0; padding: 6px 20px max(20px,env(safe-area-inset-bottom)); }
   .composer {
-    max-width: var(--measure); margin: 0 auto; padding: 10px 13px 9px;
+    max-width: var(--measure); margin: 0 auto; padding: 10px 13px;
     background: var(--panel); border-radius: var(--radius);
-    border-bottom: 1px solid transparent; transition: border-color .14s;
+    transition: background-color .14s;
   }
-  .composer:focus-within { border-bottom-color: var(--text-faint); border-radius: var(--radius) var(--radius) 0 0; }
+  .composer:focus-within { background-color: var(--panel-2); }
+  /* Keep hovered and selected tools distinct from the focused composer. */
+  .composer:focus-within > :is(.row, #editorTools) { --panel-2: var(--border); }
   .composer.dragging { outline: 2px dashed var(--text-faint); outline-offset: 3px; }
   .composer textarea {
     display: block; width: 100%; outline: none; resize: none; font-size: 16px;
     min-height: calc(1lh + 10px); max-height: min(180px,24dvh); padding: 4px 4px 6px; field-sizing: content;
   }
+  @media (forced-colors: active) {
+    .composer textarea:focus-visible { outline: revert; }
+  }
   .composer .row { display: flex; align-items: center; gap: 6px; margin-top: 6px; min-width: 0; }
   .composer .row :is(button,select) { flex: none; color: var(--text-dim); }
   .composer .row :is(button,select):hover { color: var(--text); }
   .composer .spacer { flex: 1; }
+  #chatComposer .row {
+    display: grid; margin-top: 0; row-gap: 6px;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "message message message" "tools current send";
+  }
+  #input { grid-area: message; }
+  .composer-tools { grid-area: tools; display: flex; align-items: center; gap: inherit; }
+  #editBadge { grid-area: current; max-width: 16em; }
+  #send { grid-area: send; }
   .attach-button { width: 35px; height: 35px; padding: 0; }
   .attach-button svg { width: 20px; height: 20px; }
-  #composerSize, #effort { field-sizing: content; font-size: 14px; cursor: pointer; padding: 6px 3px; border-radius: 4px; }
-  :is(#composerSize, #effort):hover { background: var(--panel-2); }
+  #composerSize, #ratio, #effort { field-sizing: content; font-size: 14px; cursor: pointer; padding: 6px 3px; border-radius: 4px; }
+  :is(#composerSize, #ratio, #effort):hover, #ratio[aria-expanded=true] { background: var(--panel-2); }
+  #ratio { font-weight: 400; gap: 5px; }
+  #ratio svg { width: 14px; height: 14px; stroke-width: 2.6; }
+  #ratioMenu { width: max-content; max-height: min(440px, var(--menu-space, 80dvh)); background: var(--panel); border-color: var(--border); }
+  #ratioMenu button {
+    display: grid; grid-template-columns: 22px 3em 1fr 16px; gap: 10px; text-align: left;
+    font-weight: 400; min-height: 36px;
+  }
+  #ratioMenu button:focus-visible { outline-offset: -2px; }
+  #ratioMenu button[aria-pressed=true] { background: var(--panel-2); font-weight: 600; }
+  #ratioMenu button[aria-pressed=false] svg { visibility: hidden; }
+  #ratioMenu small { color: var(--text-dim); font-size: 12px; font-weight: 400; text-align: right; }
+  .ratio-shape { justify-self: center; border: 1.5px solid currentColor; border-radius: 2px; }
   #modelDialog section { line-height: 1.5; font-size: 14px; }
   #modelDialog progress { width: 100%; accent-color: var(--text); }
   #modelDialog footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
   #modelStatus { overflow-wrap: anywhere; margin-block: 10px; }
-  @media (max-width: 480px) {
-    #chatComposer .row { flex-wrap: wrap; }
-    #effort { font-size: 13px; min-height: 44px; }
+  @container (max-width: 408px) {
+    #chatComposer .row:has(#editBadge:not([hidden])) {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: "message current" "tools send";
+    }
+    #editBadge { justify-self: end; }
   }
-  #composerSize, #size { font-variant-numeric: tabular-nums; }
+  @media (max-width: 480px) {
+    #effort, #ratio, #composerSize { font-size: 13px; min-height: 44px; padding-inline: 1px; }
+  }
+  #composerSize, #ratio, #ratioMenu { font-variant-numeric: tabular-nums; }
   .row button.composer-send, .row button.composer-send:hover {
     width: 36px; height: 36px; padding: 0; background: var(--text); color: var(--bg);
   }
   .row button.composer-send:hover:enabled { opacity: .82; }
   .row button.composer-send:disabled { background: var(--panel-2); color: var(--text-dim); opacity: 1; }
   .composer-send svg { width: 20px; height: 20px; stroke-width: 1.9; }
-  .row button.image-context { font-size: 12px; gap: 7px; font-weight: 400; min-width: 0; max-width: 35%; }
+  .row button.image-context { font-size: 12px; gap: 7px; font-weight: 400; min-width: 0; }
   .image-context img { width: 30px; height: 24px; object-fit: cover; border-radius: 2px; }
   .image-context span, .tool-caption { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row button.options-button { min-width: 34px; flex: 0 1 auto; }
@@ -330,11 +373,13 @@
   .options-button.changed::after { content: ""; position: absolute; width: 5px; height: 5px; top: 4px; right: 3px; background: var(--text); }
   .settings-dialog { width: min(432px, 94vw); min-width: 0; }
   .settings-dialog label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; min-height: 46px; }
-  .settings-dialog select { max-width: 58%; text-overflow: ellipsis; background: var(--panel); padding: 6px; border-radius: 3px; }
+  .settings-dialog select, .settings-dialog input[name=seed] { max-width: 58%; text-overflow: ellipsis; background: var(--panel); padding: 6px; border-radius: 3px; }
+  input[name=seed] { font-variant-numeric: tabular-nums; }
+  .action-chooser input[name=seed] { width: 100%; }
   .settings-dialog section { padding-block: 10px; border-top: 1px solid var(--border); }
   .settings-dialog header { margin-bottom: 10px; }
   .settings-dialog .helper { font-size: 13px; color: var(--text-faint); display: block; margin: 2px 0; }
-  .adapter summary { cursor: pointer; font-size: 14px; padding-block: 6px; }
+  .advanced-settings summary { cursor: pointer; font-size: 14px; padding-block: 6px; }
   .adapter .helper { overflow-wrap: anywhere; }
   .settings-dialog .layout-tools { display: flex; justify-content: space-between; align-items: center; }
   .settings-dialog #layoutButton { padding-left: 0; }
@@ -360,6 +405,8 @@
   .ref-thumb > :is(.remove-upload,.retry-upload) { position: absolute; top: 2px; right: 2px; width: 28px; min-height: 28px; padding: 0; background: #171717dd; color: white; }
   .ref-thumb > :is(.remove-upload,.retry-upload):hover { background: #111; }
   .msg.user .sent-attachment { display: block; max-width: min(220px, 100%); max-height: 180px; object-fit: contain; border-radius: 4px; }
+  .msg.user .upscale-request { display: flex; gap: 10px; align-items: center; }
+  .msg.user .upscale-request .sent-attachment { width: 48px; height: 48px; object-fit: cover; }
   .composer-wrap { container-type: inline-size; }
   #center.is-empty { overflow-y: auto; padding-block: 8vh 13vh; }
   #center.is-empty main { flex: none; overflow: visible; margin-top: auto; }
@@ -403,10 +450,12 @@
     #center.is-empty { padding-block: 2vh 6vh; }
     .settings-dialog { width: 100%; max-width: none; margin: auto 0 0; padding-bottom: max(16px,env(safe-area-inset-bottom)); border-radius: 5px 5px 0 0; }
   }
-  @media (max-width: 360px) {
+  @media (max-width: 376px) {
     #composerSize { font-size: 13px; padding-inline: 0; }
-    .composer .row { gap: 1px; }
-    .row .attach-button { width: 30px; }
+    #ratio { gap: 3px; }
+    #chatComposer .row { column-gap: 0; }
+    #chatComposer .attach-button, #chatComposer .options-button { min-width: 32px; width: 32px; padding-inline: 2px; }
+    #chatComposer .composer-send { min-width: 36px; }
     .result-menu.size-menu :is(button,a.download) { font-size: 13px; padding-inline: 5px; gap: 8px; }
   }
   /* Image viewer and editor */
@@ -440,6 +489,9 @@
   .gallery-nav .browse-image { flex: none; width: 34px; height: 36px; font-size: 20px; }
   #editorHeader #openInChat, .gallery-results { flex: none; }
   #editComposer { width: 100%; }
+  #editBranch, #expandBranch { white-space: nowrap; }
+  #editBranch[aria-pressed=true], #expandBranch[aria-pressed=true] { background: var(--panel-2); color: var(--text); font-weight: 600; }
+  #expandHint { flex: 1; }
   #editorTools, #selectionTools { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; min-width: 0; }
   #editorTools { padding-bottom: 8px; margin-bottom: 6px; border-bottom: 1px solid var(--border); }
   #selectionTools { margin-right: auto; }
@@ -455,8 +507,8 @@
   #imageEditor:not(.selecting) #selectionTools button:disabled { display: none; }
   #imageEditor.selecting .edit-options { display: none; }
   #editorPrompt { font-size: 13px; color: var(--text-dim); padding: 0 4px; }
-  #editorPrompt summary, .adapter summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
-  #editorPrompt summary::-webkit-details-marker, .adapter summary::-webkit-details-marker { display: none; }
+  #editorPrompt summary, .advanced-settings summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
+  #editorPrompt summary::-webkit-details-marker, .advanced-settings summary::-webkit-details-marker { display: none; }
   summary svg { width: 14px; height: 14px; }
   details[open] > summary > svg { transform: rotate(90deg); }
   #editorPromptText { font-size: 14px; max-height: 18dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
@@ -549,7 +601,8 @@
   .action-options input[type=radio] { width: auto; }
   .action-chooser footer { justify-content: flex-end; margin-bottom: 0; }
   .workbench [role=alert]:not(:empty), #layoutDialog #layoutError { color: var(--error); }
-  #expandStage, #compareStage { position: relative; overflow: hidden; background: var(--panel); border-radius: 3px; margin: 12px 0; height: clamp(166px, 48dvh, 600px); touch-action: none; user-select: none; }
+  #expandStage, #compareStage { position: relative; overflow: hidden; background: var(--panel); border-radius: 3px; touch-action: none; user-select: none; }
+  #expandStage { margin: 12px 0; height: clamp(166px, 48dvh, 600px); }
   #expandBoard { position: absolute; background: repeating-conic-gradient(var(--panel) 0 25%, var(--panel-2) 0 50%) 0/16px 16px;
     outline: 1px dashed var(--text-dim); }
   #expandSource { position: absolute; pointer-events: none; overflow: hidden; }
@@ -566,7 +619,14 @@
   #marginFields input, #expandPrompt { width: 100%; margin-top: 4px; }
   #expandPrompt { margin: 0 0 12px; }
   #expandError:not(:empty) { color: var(--text); font-weight: 600; }
-  #compareStage { height: 66dvh; }
+  #compareDialog {
+    width: calc(100% - 24px); height: calc(100dvh - 24px); max-height: none;
+    padding: 6px 12px 10px;
+  }
+  #compareDialog[open] { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); gap: 6px; }
+  #compareHelp { flex: 1; margin: 0; text-align: center; line-height: 1.3; }
+  #compareDialog footer { margin: 0; }
+  #compareStage { cursor: ew-resize; }
   #compareStage.zoomed { cursor: grab; }
   #compareStage img { position: absolute; pointer-events: none; }
   #compareBar { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #fff; box-shadow: 0 0 1px 1px #0008; }
@@ -574,6 +634,11 @@
     transform: translate(-50%, -50%); width: 36px; height: 36px; border-radius: 4px; color: #121212; background: white; font-weight: bold; }
   #compareSlider { flex: 1; min-width: 60px; }
   #compareDialog footer span { margin: 0; }
+  @media (max-width: 720px), (max-height: 500px) {
+    #compareDialog { width: 100%; height: 100dvh; padding: 2px 6px max(6px, env(safe-area-inset-bottom)); border: none; border-radius: 0; }
+    #compareDialog[open] { gap: 4px; }
+    #compareHelp { font-size: 12px; }
+  }
   @media (max-width: 560px) {
     #layoutDialog { padding: 12px; width: 100%; max-width: 100%; }
     #layoutDialog header { top: -12px; gap: 4px; }
@@ -586,25 +651,25 @@
     #expandSize { order: 1; width: 100%; }
     #expandDialog header { gap: 0; }
     #expandDialog footer { position: sticky; bottom: -11px; padding-block: 6px; background: var(--bg); justify-content: flex-end; }
-    #expandHint { flex: 1; }
+    #expandHint { flex-basis: 100%; }
     #expandDialog .presets { justify-content: space-between; gap: 1px; }
-    #compareDialog footer { font-size: 11px; }
+    #compareHelp { order: 1; flex-basis: 100%; }
+    #compareDialog footer { font-size: 11px; gap: 4px; }
     #compareSlider { order: -1; flex-basis: 100%; }
     #compareAfter { margin-left: auto !important; }
   }
   @media (pointer: coarse) {
-    button, .image-files a, a.download, #mode, #composerSize { min-height: 44px; }
+    button, .image-files a, a.download, #mode, #composerSize, #ratio, #ratioMenu button { min-height: 44px; }
     .icon-button, .attach-button, .row button.composer-send, #selectionTools button { min-width: 44px; }
     #selectionTools { flex-wrap: wrap; }
     #editorTools { row-gap: 6px; }
     #selectionBox i, .region i { width: 30px; height: 30px; }
     input, select { font-size: 16px; }
   }
-  @media (max-width: 340px) {
-    #chatComposer .row { gap: 0; }
+  @media (max-width: 350px) {
     #composerSize { font-size: 12px; }
-    #chatComposer .attach-button, #chatComposer .options-button { min-width: 26px; width: 26px; padding-inline: 2px; }
-    #chatComposer .image-context { padding-inline: 2px; }
+    #chatComposer .attach-button, #chatComposer .options-button { min-width: 26px; width: 26px; }
+    #editBadge { padding-inline: 2px; }
     #chatComposer .composer-send { min-width: 34px; width: 34px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -658,21 +723,24 @@
         <div id="chooseImage" hidden>Choose an image<button id="chooseUpload">Upload</button><button id="chooseGallery">Gallery</button></div>
         <div id="uploadPreview" class="attachment-preview" hidden></div>
         <div id="uploadError" class="upload-error" role="alert"></div>
-        <textarea id="input" rows="1" aria-label="Message" placeholder="Ask anything or describe an image…"></textarea>
         <div class="row">
-          <button id="upload" class="attach-button" title="Attach images" aria-label="Attach reference images" data-icon="attach" hidden></button>
-          <select id="composerSize" aria-label="New image resolution" title="New image resolution in pixels"></select>
-          <select id="effort" aria-label="Response effort" autocomplete="off" hidden>
-            <option value="fast">Fast</option>
-            <option value="auto" selected>Auto</option>
-            <option value="thinking">Thinking</option>
-          </select>
-          <input type="file" id="uploadFile" accept="image/png,image/jpeg,image/webp" multiple hidden>
-          <button class="options-button" data-icon="settings" aria-haspopup="dialog" aria-label="Image settings" title="Image settings"><span class="tool-caption">Settings</span></button>
-          <span class="spacer"></span>
+          <textarea id="input" rows="1" aria-label="Message" placeholder="Ask anything or describe an image…"></textarea>
+          <div class="composer-tools">
+            <button id="upload" class="attach-button" title="Attach images" aria-label="Attach reference images" data-icon="attach" hidden></button>
+            <select id="composerSize" aria-label="New image resolution" title="New image resolution in pixels"></select>
+            <button id="ratio" type="button" title="New image aspect ratio" aria-controls="ratioMenu"><span></span></button>
+            <select id="effort" aria-label="Response effort" autocomplete="off" hidden>
+              <option value="fast">Fast</option>
+              <option value="auto" selected>Auto</option>
+              <option value="thinking">Thinking</option>
+            </select>
+            <input type="file" id="uploadFile" accept="image/png,image/jpeg,image/webp" multiple hidden>
+            <button class="options-button" data-icon="settings" aria-haspopup="dialog" aria-label="Image settings" title="Image settings"><span class="tool-caption" hidden></span></button>
+          </div>
           <button id="editBadge" class="image-context" aria-label="Current image" hidden></button>
           <button id="send" class="composer-send" aria-label="Send" title="Send" data-icon="send"></button>
         </div>
+        <div id="ratioMenu" class="result-menu" role="group" aria-label="New image aspect ratio" popover></div>
         <div class="message-note" id="layoutNote" hidden></div>
         <dialog class="settings-dialog" aria-label="Image settings">
           <header><strong>Image settings</strong><button class="settings-done">Done</button></header>
@@ -697,17 +765,10 @@
               </select>
             </label>
           </section>
-          <section id="canvasSettings">
-            <span class="helper" id="newImageHint" hidden>For new images</span>
-            <label>Aspect ratio <select id="ratio"></select></label>
-            <label>Resolution <select id="size"></select></label>
-            <span class="helper">Smaller images render faster. Upscale favorites later.</span>
-          </section>
           <section id="freedomSettings">
             <label>Creative freedom
               <select id="creativeFreedom">
                 <option value="low" title="Stay close to my prompt.">Low</option>
-                <option value="medium" title="Fill in visual details.">Medium</option>
                 <option value="high" title="Take creative liberties and elaborate on the scene.">High</option>
               </select>
             </label>
@@ -753,7 +814,7 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
       <span>Full size</span>
     </button>
-    <a download title="Download original PNG">
+    <a class="download" download title="Download original PNG">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
       <span>Download</span>
     </a>
@@ -821,13 +882,14 @@
       <summary data-icon="next">Original prompt</summary>
       <p id="editorPromptText"></p>
     </details>
-    <textarea rows="1" aria-label="Edit instruction" placeholder="Describe a change to this image…"></textarea>
+    <textarea rows="1" aria-label="Question or edit instruction" placeholder="Ask about this image or describe a change…"></textarea>
     <div class="row">
       <button type="button" class="attach-button" aria-label="Attach reference images" title="Attach reference images" data-icon="attach"></button>
       <input type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
       <button class="options-button" aria-haspopup="dialog" aria-label="Image settings" data-icon="settings" title="Image settings"><span class="tool-caption">Original size</span></button>
       <span class="spacer"></span>
-      <button type="button" class="composer-send" aria-label="Send edit" title="Send edit" data-icon="send"></button>
+      <button type="button" id="editBranch" aria-pressed="false" title="Send in a new chat with the history through this image" data-icon="branch" hidden>Branch</button>
+      <button type="button" class="composer-send" aria-label="Send" title="Send" data-icon="send"></button>
     </div>
     <dialog class="settings-dialog" aria-label="Edit settings">
       <header><strong>Edit settings</strong><button class="settings-done">Done</button></header>
@@ -847,11 +909,15 @@
       </select>
     </label>
   </section>
-  <section class="adapter" hidden>
+  <section class="advanced-settings">
     <details>
       <summary>Advanced</summary>
-      <label>LoRA <select name="lora" aria-label="Diffusion LoRA"><option value="">No LoRA</option></select></label>
-      <span class="helper">Diffusion adapters from app/models/loras</span>
+      <label>Seed <input name="seed" inputmode="numeric" autocomplete="off" placeholder="Random"></label>
+      <span class="helper">Applies to your next message. Leave blank for a random seed.</span>
+      <div class="adapter" hidden>
+        <label>LoRA <select name="lora" aria-label="Diffusion LoRA"><option value="">No LoRA</option></select></label>
+        <span class="helper">Diffusion adapters from app/models/loras</span>
+      </div>
     </details>
   </section>
 </template>
@@ -867,15 +933,23 @@
   <div id="marginFields"></div>
   <input id="expandPrompt" maxlength="16000" aria-label="Describe the new area" placeholder="Describe the new area (optional)">
   <p id="expandError" role="alert"></p>
-  <footer><span id="expandHint">Only the new area will be filled.</span><button id="expandApply">Expand</button></footer>
+  <footer>
+    <span id="expandHint">Only the new area will be filled.</span>
+    <button type="button" id="expandBranch" aria-pressed="false" title="Expand in a new chat with the history through this image" data-icon="branch" hidden>Branch</button>
+    <button id="expandApply">Expand</button>
+  </footer>
 </dialog>
 <dialog id="compareDialog" class="workbench" aria-labelledby="compareTitle">
-  <header><strong id="compareTitle">Compare</strong><button id="compareZoom" aria-pressed="false">100%</button><button id="compareClose">Done</button></header>
+  <header>
+    <strong id="compareTitle">Compare</strong>
+    <p id="compareHelp"></p>
+    <button id="compareZoom" aria-pressed="false">100%</button>
+    <button id="compareClose">Done</button>
+  </header>
   <div id="compareStage">
     <img id="compareResult" alt="Upscaled"><img id="compareOriginal" alt="Original"><div id="compareBar"></div>
   </div>
   <footer><span id="compareBefore"></span><input id="compareSlider" type="range" aria-label="Before and after divider" min="0" max="100" value="50"><span id="compareAfter"></span></footer>
-  <p id="compareHelp"></p>
 </dialog>
 <dialog id="layoutDialog" aria-labelledby="layoutTitle">
   <header><strong id="layoutTitle"><span>Image </span>Layout</strong><button id="layoutCancel" type="button">Cancel</button><button id="layoutApply">Apply layout</button></header>
@@ -921,15 +995,19 @@ const paths = {
   send: "M12 20V4m-7 7 7-7 7 7",
   idea: "M9 17c0-3-4-4-4-8a7 7 0 0 1 14 0c0 4-4 5-4 8ZM10 21h4",
   edit: "m4 16-1 5 5-1L21 7l-4-4ZM14 6l4 4",
+  expand: "M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 8h8v8H8Z",
   image: "M3 4h18v16H3ZM3 17l6-6 5 5 3-3 4 4M16 8h.5v.5H16Z",
   versions: "m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5",
   branch: "M6 4v12m0 0a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Zm0 0c0-7 12-2 12-10m-4 3 4-4 4 4",
   chat: "M4 3h16v14H9l-5 4ZM8 8h8m-8 4h5",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2",
+  spinner: "M21 12a9 9 0 1 1-9-9",
   more: "M4 12h.5m7.25 0h.5m7.25 0h.5",
   details: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 11v6m0-10v.5",
   prev: "m15 6-6 6 6 6",
   next: "m9 6 6 6-6 6",
   down: "m5 9 7 7 7-7",
+  check: "m5 12 5 5L20 7",
   copy: "M8 8h13v13H8ZM16 5V3H3v13h2"
 };
 function icon(name) {
@@ -972,18 +1050,25 @@ function notice(message, label, onClick) {
   }
   noticeTimeout = setTimeout(() => { if (!box.matches(":focus-within")) box.hidden = true; }, label ? 7000 : 3500);
 }
+function openJob(job, focus = false) {
+  if (editTarget) {
+    if (!gallery.canLeaveEdit()) return;
+    closeEditor();
+  }
+  const visible = !gallery.active && $("turn-" + job.id);
+  gallery.showChat();
+  loadThread(chainOf(job.id), {startId:visible ? latestId : job.id, exact:true, focusTurn:focus && job.id});
+}
 function showQueued(job) {
-  notice("Queued", "View in chat", () => {
-    gallery.showChat();
-    loadThread(chainOf(job.id), {startId: job.id});
-  });
+  const label = job.action === "upscale" ? upscaleName(job) + " queued" : "Queued";
+  notice(label, "View in chat", () => openJob(job, true));
 }
 
 // ---------- active creation ----------
 let latestId = null;
 const galleryItems = new Map();
 const drafts = new Map();
-const conversation = createConversationState(galleryItems, item => resolutions.source(item), drafts);
+const conversation = createConversationState(galleryItems, drafts);
 const {buildChains, chainOf, threadBranch, inheritedTurns} = conversation;
 const ready = new Set();
 const submitting = new Set();
@@ -994,40 +1079,53 @@ const freedom = $("creativeFreedom");
 const freedomOptions = [...freedom.options];
 
 // ---------- canvas size options ----------
-const ASPECTS = { "1:1": [1024, 1024], "16:9": [1344, 768], "9:16": [768, 1344], "4:3": [1152, 864], "3:4": [864, 1152], "3:2": [1248, 832], "2:3": [832, 1248], "2:1": [1024, 512], "1:2": [512, 1024] };
+const ASPECTS = {
+  "1:1": [1024, 1024],
+  "16:9": [1344, 768], "4:3": [1152, 864], "3:2": [1248, 832], "2:1": [1024, 512],
+  "9:16": [768, 1344], "3:4": [864, 1152], "2:3": [832, 1248], "1:2": [512, 1024]
+};
 const SIZE_SCALES = { Small: 0.5, Medium: 1, Large: 1.5 };
-const ratio = $("ratio"), resolution = $("size"), composerSize = $("composerSize");
-for (const shape of ["1:1", "16:9", "4:3", "3:2", "2:1", "9:16", "3:4", "2:3", "1:2"]) {
-  ratio.add(new Option(shape,shape));
-}
+const ratio = $("ratio"), ratioMenu = $("ratioMenu"), composerSize = $("composerSize");
 const savedDimensions = localStorage.getItem("ideograph.dimensions");
 const [savedRatio, savedResolution] = (savedDimensions || localStorage.getItem("ideogram-ui.dims") || "").split("|");
 ratio.value = Object.hasOwn(ASPECTS, savedRatio) ? savedRatio : "1:1";
 // Before the quality picker, startup saved Medium even without a user choice.
 const legacyDefault = !savedDimensions && savedResolution === "Medium" && !localStorage.getItem("ideograph.renderMode");
-for (const name of Object.keys(SIZE_SCALES)) {
-  resolution.add(new Option("", name));
-  composerSize.add(new Option("", name));
-}
-resolution.value = !legacyDefault && Object.hasOwn(SIZE_SCALES, savedResolution) ? savedResolution : "Small";
-function dimensions(size = resolution.value) {
-  return ASPECTS[ratio.value].map(n => n * SIZE_SCALES[size]);
+for (const name of Object.keys(SIZE_SCALES)) composerSize.add(new Option("", name));
+composerSize.value = !legacyDefault && Object.hasOwn(SIZE_SCALES, savedResolution) ? savedResolution : "Small";
+
+function dimensions(size = composerSize.value, shape = ratio.value) {
+  return ASPECTS[shape].map(n => n * SIZE_SCALES[size]);
 }
 function updateDimensions() {
-  for (const option of resolution.options) {
-    const pixels = dimensions(option.value);
-    option.text = pixels.join(" × ") + " px";
-    composerSize.options[option.index].text = pixels.join("×");
+  for (const option of composerSize.options) option.text = dimensions(option.value).join("×");
+  ratio.querySelector("span").textContent = ratio.value;
+  ratio.setAttribute("aria-label", "New image aspect ratio, " + ratio.value);
+  for (const choice of ratioMenu.children) {
+    choice.setAttribute("aria-pressed", String(choice.value === ratio.value));
+    choice.querySelector("small").textContent = dimensions(composerSize.value, choice.value).join("×");
   }
-  composerSize.value = resolution.value;
-  localStorage.setItem("ideograph.dimensions", ratio.value + "|" + resolution.value);
+  localStorage.setItem("ideograph.dimensions", ratio.value + "|" + composerSize.value);
   updateComposer();
 }
-ratio.onchange = resolution.onchange = updateDimensions;
-composerSize.onchange = () => {
-  resolution.value = composerSize.value;
-  updateDimensions();
-};
+composerSize.onchange = updateDimensions;
+ratio.append(icon("down"));
+for (const [shape, [width, height]] of Object.entries(ASPECTS)) {
+  const choice = el("button");
+  choice.type = "button";
+  choice.value = shape;
+  const preview = el("span", "ratio-shape");
+  const scale = 20 / Math.max(width, height);
+  preview.style.width = width * scale + "px";
+  preview.style.height = height * scale + "px";
+  choice.append(preview, shape, el("small"), icon("check"));
+  choice.onclick = () => {
+    ratio.value = shape;
+    updateDimensions();
+  };
+  ratioMenu.append(choice);
+}
+bindPopoverMenu(ratio, ratioMenu);
 
 // Each composer owns its text, reference and pending upload.
 function bindComposer(box, submit, isSubmitting, getTarget) {
@@ -1038,11 +1136,12 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
   const settings = box.querySelector(".settings-dialog");
   const settingsButton = box.querySelector(".options-button");
   settings.append($("editOptions").content.cloneNode(true));
-  const advanced = settings.querySelector(".adapter details");
+  const advancedSettings = settings.querySelector(".advanced-settings");
+  const advanced = advancedSettings.querySelector("details");
   advanced.querySelector("summary").prepend(icon("next"));
   settingsButton.onclick = () => {
     refreshSettings();
-    advanced.open = !!lora.value;
+    advanced.open = !!(lora.value || seed.value);
     settings.showModal();
   };
   settings.addEventListener("click", event => {
@@ -1050,26 +1149,45 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
     const rect = settings.getBoundingClientRect();
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) settings.close();
   });
-  settings.querySelector(".settings-done").onclick = () => settings.close();
+  const seed = settings.querySelector('[name="seed"]');
+  const done = settings.querySelector(".settings-done");
+  done.onclick = () => {
+    if (!advancedSettings.hidden && !seed.checkValidity()) {
+      advanced.open = true;
+      seed.reportValidity();
+      return;
+    }
+    settings.close();
+  };
+  seed.onkeydown = event => {
+    if (event.key === "Enter") { event.preventDefault(); done.click(); }
+  };
+  function refreshSeed() {
+    seed.setCustomValidity("");
+    try { parseSeed(seed.value); } catch (err) { seed.setCustomValidity(err.message); }
+    refreshSettings();
+  }
+  seed.oninput = refreshSeed;
   const size = box.querySelector('[name="edit_size"]');
   const original = size.querySelector('[value="original"]');
   const lora = box.querySelector('[name="lora"]');
   function setEditOptions(options = {}) {
     size.value = options?.edit_size || "original";
     lora.value = options?.lora || "";
-    refreshSettings();
+    seed.value = options?.seed ?? "";
+    refreshSeed();
   }
   function refreshSettings() {
     const selecting = field !== input && dialog.classList.contains("selecting");
     const output = settings.querySelector(".edit-options");
     const useSize = field === input ? !output.hidden : !selecting;
     if (field !== input) settings.querySelector(".selection-hint").hidden = !selecting;
-    const hasCanvasOptions = field === input && !$("canvasSettings").hidden;
+    const hasCanvasOptions = field === input && !composerSize.hidden;
     const override = field === input && $("mode").value !== "auto";
     const textOnly = field === input && $("mode").value === "chat";
-    lora.closest(".adapter").hidden = textOnly || lora.options.length < 2;
-    const changed = [override, !textOnly && lora.value, useSize && size.value !== "original",
-      hasCanvasOptions && ratio.value !== "1:1",
+    advancedSettings.hidden = textOnly;
+    lora.closest(".adapter").hidden = lora.options.length < 2;
+    const changed = [override, !textOnly && lora.value, !textOnly && seed.value, useSize && size.value !== "original",
       field === input && activeLayout($("mode").value, getTarget(), attachments),
       field === input && !freedom.disabled && freedom.value !== "low"].filter(Boolean).length;
     const caption = settingsButton.querySelector(".tool-caption");
@@ -1077,12 +1195,13 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
     if (override) labels.push($("mode").selectedOptions[0].text);
     if (field === input && !$("layoutButton").disabled && layoutEditor.value) labels.push("Layout");
     if (lora.value && !textOnly) labels.push(lora.selectedOptions[0].text);
-    if (hasCanvasOptions) labels.push(ratio.value);
+    if (seed.value && !textOnly) labels.push("Fixed seed");
     if (useSize && (!hasCanvasOptions || size.value !== "original")) {
       labels.push(size.value === "original" ? "Original size" : size.selectedOptions[0].text.split(" · ")[0]);
     }
     if (field === input && !freedom.disabled && freedom.value !== "low") labels.push(freedom.selectedOptions[0].text);
-    caption.textContent = override ? labels[0] : labels.join(" · ") || "Settings";
+    caption.textContent = override ? labels[0] : labels.join(" · ");
+    caption.hidden = !labels.length;
     settingsButton.classList.toggle("override", override);
     settingsButton.title = "Image settings" + (labels.length ? " · " + labels.join(" · ") : "");
     settingsButton.setAttribute("aria-description", (changed ? changed + " customized. " : "") + labels.join(", "));
@@ -1276,7 +1395,7 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
     if (!attachButton.hidden && files.length) upload(files);
   });
   return {field, attachButton, pickFiles, lora, refreshSettings, referenceNotice, setAttachments, renderReferences, setText, showError, updateButton, setEditOptions,
-    get editOptions() { return {edit_size: size.value, lora: lora.value || undefined}; },
+    get editOptions() { return {edit_size: size.value, lora: lora.value || undefined, seed: seed.value.trim()}; },
     get attachments() { return attachments; }, get uploading() { return unresolved(); }};
 }
 
@@ -1289,6 +1408,8 @@ function chatTarget() {
 }
 const chat = bindComposer($("chatComposer"), send, () => submitting.has(openThreadId), chatTarget);
 const editor = bindComposer($("editComposer"), submitImageEdit, () => !!editTarget?.sending, () => ({base: editTarget?.source}));
+const editBranch = createBranchOption($("editBranch"));
+const expandBranch = createBranchOption($("expandBranch"));
 const selectionEditor = createSelectionEditor(dialog, editor);
 const imageViewer = createImageViewer(dialog);
 const gallery = createGallery();
@@ -1306,29 +1427,32 @@ function updateDraftVisibility() {
 }
 function updateComposer() {
   const mode = $("mode").value;
-  const {base, pending} = chatTarget();
+  const {base, pending, pointed} = chatTarget();
   const box = $("chatComposer");
   const editing = mode === "edit" || mode === "auto";
   const textOnly = mode === "chat";
   const supportsLayout = canLayout(mode, {base, pending}, chat.attachments);
   const hasLayout = supportsLayout && layoutEditor.value;
   // Auto can generate or edit, both before and after the first turn.
-  $("canvasSettings").hidden = mode === "edit" || textOnly;
-  $("newImageHint").hidden = !editing || $("canvasSettings").hidden;
-  composerSize.hidden = $("canvasSettings").hidden;
+  const hideCanvas = mode === "edit" || textOnly;
+  composerSize.hidden = ratio.hidden = hideCanvas;
   box.querySelector(".edit-options").hidden = !editing;
-  box.querySelector(".layout-tools").hidden = $("canvasSettings").hidden;
+  box.querySelector(".layout-tools").hidden = hideCanvas;
   $("layoutButton").disabled = !supportsLayout;
   $("layoutHelp").textContent = supportsLayout ? "Place objects and text" : chat.attachments.length
     ? "Remove references to use Layout." : "Choose New image to use Layout.";
   $("layoutNote").hidden = !layoutEditor.value || supportsLayout;
   $("layoutNote").textContent = chat.attachments.length ? "Layout paused. Remove references to use it." : "Layout paused. Choose New image to use it.";
   freedom.disabled = textOnly || mode === "edit" || !!chat.attachments.length || !!hasLayout;
-  $("freedomSettings").hidden = $("canvasSettings").hidden;
+  $("freedomSettings").hidden = hideCanvas;
   $("freedomHelp").textContent = chat.attachments.length ? "Creative freedom applies to images made from text alone." :
     hasLayout ? "The layout supplies the image description." : freedom.selectedOptions[0].title + " Applies to new images from text.";
   const target = $("editBadge");
-  target.hidden = (!base && !pending) || mode === "generate" || textOnly || chat.attachments.length > 0;
+  // "Edit image" is a promise. In Auto the model decides between a new picture and a change,
+  // so the label appears only when the change is certain: Edit was chosen for this message,
+  // or Branch was clicked on the picture.
+  const certain = mode === "edit" || (mode === "auto" && pointed);
+  target.hidden = !(pending || (base && certain)) || mode === "generate" || textOnly || chat.attachments.length > 0;
   if (!target.hidden) {
     target.replaceChildren();
     if (!pending) {
@@ -1337,7 +1461,8 @@ function updateComposer() {
       img.alt = "";
       target.append(img);
     } else target.append(icon("image"));
-    const label = pending ? "Waiting for reply" : "Edit image";
+    const previous = galleryItems.get(latestId);
+    const label = !pending ? "Edit image" : previous?.action === "upscale" ? upscaleName(previous) : "Waiting for reply";
     target.append(el("span","",label));
     target.title = pending ? "Waiting for the previous turn" : "Edit the current image or select an area";
     target.disabled = !!pending;
@@ -1348,7 +1473,7 @@ function updateComposer() {
   $("chooseImage").hidden = !needsImage;
   updateDraftVisibility();
   input.placeholder = {chat: "Ask a question…", edit: "Describe a change…", generate: "Describe a new image…"}[mode] ||
-    (base || chat.attachments.length ? "Ask or describe a change…" : "Ask anything or describe an image…");
+    (pointed ? "Ask or describe a change…" : "Ask anything or describe an image…");
   chat.refreshSettings();
 }
 $("mode").onchange = freedom.onchange = updateComposer;
@@ -1403,13 +1528,15 @@ library.addEventListener("keydown", e => {
 syncLibrary();
 
 // ---------- health + version handshake ----------
-const PAGE_BUILD = "53";
+const PAGE_BUILD = "60";
 async function checkHealth() {
   try {
     const h = await (await fetch("/api/health", {cache:"no-store"})).json();
     // A failed health probe says nothing about the installed adapters.
     const features = h.backend_features;
     if (h.backend === "ok" && features) {
+      editBranch.available = expandBranch.available = h.build === PAGE_BUILD && !!features.branch_image;
+      imageActions.seededVariation = h.build === PAGE_BUILD && !!features.seeded_variation;
       effortControls.configure(features);
       $("chooseUpload").hidden = $("photoHint").hidden = chat.attachButton.hidden = editor.attachButton.hidden = !features.native_edit;
       $("selectionTools").hidden = !features.selection_edit;
@@ -1453,7 +1580,7 @@ function captureDraft() {
 
 function restoreDraft(draft = {}) {
   $("mode").value = draft.mode || "auto";
-  freedom.value = draft.freedom || "low";
+  freedom.value = freedomOptions.some(o => o.value === draft.freedom) ? draft.freedom : "low";
   const text = draft.text || "";
   if (input.value !== text) chat.setText(text);
   if (draft.attachments !== chat.attachments) chat.setAttachments(draft.attachments);
@@ -1467,7 +1594,7 @@ function switchDraft(nextId, key = nextId) {
   if (key === draftKey) return;
   const current = captureDraft();
   if (galleryItems.get(draftKey)?.action === "branch" || current.text || current.attachments.length ||
-      current.layout || current.lora || current.edit_size !== "original" || current.mode !== "auto" || current.freedom !== "low") {
+      current.layout || current.lora || current.seed || current.edit_size !== "original" || current.mode !== "auto" || current.freedom !== "low") {
     drafts.set(draftKey, current);
   }
   draftKey = key;
@@ -1515,8 +1642,8 @@ function openComposerImage(button, source) {
   if (base && base !== source && (!galleryItems.has(base) || galleryItems.get(base).image_url)) {
     refs.unshift({id:base, name:"Previous canvas"});
   }
-  const seed = {text:input.value, attachments:refs, ...chat.editOptions};
-  const origin = {key:draftKey, attachments:chat.attachments, upload, seed};
+  const initialDraft = {text:input.value, attachments:refs, ...chat.editOptions};
+  const origin = {key:draftKey, attachments:chat.attachments, upload, initialDraft};
   const description = upload?.name || savedPrompt(galleryItems.get(source) || {});
   openImage(button, referenceUrl(source + ".png"), description, source, parentId, false, origin);
 }
@@ -1527,7 +1654,7 @@ function saveEdit() {
   if (!editTarget) return;
   const {key} = editTarget;
   const selection = selectionEditor.snapshot();
-  if (editor.field.value || editor.attachments.length || selection || editor.editOptions.lora || editor.editOptions.edit_size !== "original") {
+  if (editor.field.value || editor.attachments.length || selection || editor.editOptions.lora || editor.editOptions.seed || editor.editOptions.edit_size !== "original") {
     editDrafts.set(key, {text:editor.field.value, attachments:editor.attachments, selection,
       origin:editTarget.origin, ...editor.editOptions});
   } else editDrafts.delete(key);
@@ -1538,21 +1665,22 @@ function openImage(button, url, description, source, parent, startFull = false, 
   saveEdit();
   const conversationId = gallery.active ? chainOf(source)?.[0].id : openThreadId;
   const key = conversationId + "/" + source;
-  editTarget = {key, source, parent, button, sending:false, origin};
+  const historyParent = gallery.active ? conversation.continuation(source, null) : chatTarget().parentId;
+  editTarget = {key, source, parent:historyParent, button, sending:false, origin};
   const previous = editDrafts.get(key);
-  const draft = {...(previous || origin?.seed)};
+  const draft = {...(previous || origin?.initialDraft)};
   if (origin && previous) {
     // Reopening after changes in the composer must not resurrect removed files.
     if (previous.origin?.attachments !== origin.attachments && (previous.origin || origin.attachments.length)) {
-      draft.attachments = origin.seed.attachments;
+      draft.attachments = origin.initialDraft.attachments;
     }
-    const baseline = previous.origin?.seed || {text:"", edit_size:"original"};
-    for (const key of ["text", "edit_size", "lora"]) {
-      if (baseline[key] !== origin.seed[key]) draft[key] = origin.seed[key];
+    const baseline = previous.origin?.initialDraft || {text:"", edit_size:"original"};
+    for (const key of ["text", "edit_size", "lora", "seed"]) {
+      if (baseline[key] !== origin.initialDraft[key]) draft[key] = origin.initialDraft[key];
     }
   }
   const item = galleryItems.get(source);
-  if (item?.image_url) url = resolutions.current(item).image_url;
+  editBranch.reset(source);
   const image = $("editorImage");
   const target = editTarget;
   $("editorActions").replaceChildren();
@@ -1565,7 +1693,7 @@ function openImage(button, url, description, source, parent, startFull = false, 
     const inherited = origin && item?.image_url && galleryItems.get(conversationId)?.action === "branch"
       && !chainOf(conversationId)?.some(turn => turn.id === source);
     const actions = imageActions.controls(original,inherited ? conversationId : parent,selectionEditor);
-    if (item?.image_url) resolutions.mount(item,actions,download,image);
+    if (item?.image_url) resolutions.mount(item,actions,conversationId,download);
     else describeDownload(download,source,image.naturalWidth,image.naturalHeight);
     $("editorActions").replaceChildren(actions);
   };
@@ -1617,7 +1745,7 @@ function canvasButton(img, source, parent, className = "") {
   button.setAttribute("aria-label", img.alt ? "View or edit image: " + img.alt : "View or edit image");
   button.setAttribute("aria-haspopup", "dialog");
   button.appendChild(img);
-  button.addEventListener("click", () => openImage(button, img.src, img.alt, source, parent));
+  button.addEventListener("click", () => openImage(button, referenceUrl(source + ".png"), img.alt, source, parent));
   return button;
 }
 
@@ -1697,7 +1825,8 @@ function chatTitle(chain) {
 }
 
 function chainCard(chain, startId) {
-  const {path} = threadBranch(chain, startId);
+  const {job, waiting} = chainActivity(chain, ready);
+  const {path} = threadBranch(chain, startId || job?.id, !!job && !startId);
   const latest = path.at(-1);
   const label = chatTitle(chain);
   const branched = chain[0].action === "branch";
@@ -1711,34 +1840,49 @@ function chainCard(chain, startId) {
   }
   const frame = el("span", "cimg");
   const preview = path.findLast(item => item.image_url);
-  if (preview) {
+  const source = latest.action === "upscale" && !latest.image_url && latest.init_image;
+  if (source || preview) {
     const img = new Image();
     img.loading = "lazy";
     img.alt = "";
-    img.src = thumbnailUrl(preview);
+    img.src = source ? referenceUrl(source) + "&thumbnail=1" : thumbnailUrl(preview);
     frame.appendChild(img);
   }
-  if (!preview) frame.append(icon(branched ? "branch" : "chat"));
+  if (!preview && !source) frame.append(icon(branched ? "branch" : "chat"));
   const versions = chain.filter(item => item.image_url).length;
   const meta = el("span","cmeta");
   const title = el("span");
   title.textContent = label.length > 80 ? label.slice(0,78).replace(/\s+\S*$/,"") + "…" : label;
   meta.append(title);
   card.append(frame,meta);
-  const running = chain.find(item => item.status === "running");
-  const queued = chain.filter(item => item.status === "queued").length;
-  const states = [];
-  if (running) states.push(shortStatus(running));
-  if (queued) states.push(queued === 1 && !running ? "Queued" : queued + " queued");
-  if (!states.length && chain.some(item => ready.has(item.id))) states.push("Ready");
-  if (!states.length && latest.status === "error") states.push("Failed");
   const status = el("span","job-state");
-  const summary = states.join(" · ") || (versions ? versions + (versions === 1 ? " image" : " images") : "");
-  const kind = chain.length === 1 ? "New branch" : "Branch";
-  status.textContent = branched ? [kind, summary].filter(Boolean).join(" · ") : summary || "Conversation";
+  if (job?.status === "running" || job?.status === "queued") {
+    const indicator = icon(job.status === "running" ? "spinner" : "clock");
+    indicator.classList.add(job.status);
+    meta.append(indicator);
+    status.classList.add("busy");
+  } else if (job) {
+    status.classList.add("unread");
+  }
+  const activity = job || latest;
+  if (activity.action === "upscale") {
+    status.id = "activity-" + activity.id;
+    status.dataset.waiting = waiting;
+    showUpscaleStatus(status, activity);
+  } else {
+    const states = [];
+    if (job?.status === "running") states.push(shortStatus(job));
+    if (waiting) states.push(waiting === 1 && !states.length ? "Queued" : waiting + " queued");
+    if (job && ready.has(job.id)) states.push(job.unchanged ? "No change" : "Ready");
+    if (!job && latest.status === "error") states.push("Failed");
+    const summary = states.join(" · ") || (versions ? versions + (versions === 1 ? " image" : " images") : "");
+    const kind = chain.length === 1 ? "New branch" : "Branch";
+    status.textContent = branched ? [kind, summary].filter(Boolean).join(" · ") : summary || "Conversation";
+  }
   meta.append(status);
   card.addEventListener("click", () => {
     if (drawerOpen) closeDrawer(false);
+    if (!startId && job) return openJob(job, true);
     gallery.showChat();
     loadThread(chain, {startId});
   });
@@ -1777,9 +1921,9 @@ function isLastReply(id) {
   return id === latestId || (latest?.action === "branch" && latest.meta.side === "assistant" && latest.meta.parent === id);
 }
 
-function loadThread(chain, {startId, navigate = true, forkId, focusTurn, focusPrompt} = {}) {
+function loadThread(chain, {startId, navigate = true, exact = false, forkId, focusTurn, focusPrompt} = {}) {
   if (!chain) return;
-  const {path, children} = threadBranch(chain, startId, !navigate);
+  const {path, children} = threadBranch(chain, startId, exact || !navigate);
   latestId = path.at(-1).id;
   if (!gallery.active) for (const item of path) ready.delete(item.id);
   const rootKey = "root-" + chain[0].id;
@@ -1800,12 +1944,13 @@ function loadThread(chain, {startId, navigate = true, forkId, focusTurn, focusPr
   const anchorTop = anchor && anchor.getBoundingClientRect().top;
   const turns = document.createDocumentFragment();
   const roots = children.get(null);
+  const latestImage = path.findLast(item => item.image_url);
   if (roots?.length > 1) turns.appendChild(branchPicker(rootKey, roots, path[0].id));
   function appendTurn(item, parent = item.id) {
     const existing = !navigate && $("turn-" + item.id);
     if (existing && existing.dataset.complete === "true" && existing.dataset.latest === String(isLastReply(item.id))) {
       turns.append(existing.previousElementSibling, existing);
-    } else appendSavedTurn(turns, item, parent);
+    } else appendSavedTurn(turns, item, parent, item === latestImage || item.id === (focusTurn || startId));
   }
   path.forEach((item, index) => {
     if (item.action === "branch") {
@@ -1891,6 +2036,9 @@ function branchButton(item, side = "assistant") {
   if (side === "user") {
     button.title = "Branch from here to revise this message";
     button.setAttribute("aria-label",button.title);
+  } else if (item.image_url) {
+    button.title = "Branch from here";
+    button.append("Branch");
   } else button.append("Branch from here");
   button.onclick = async () => {
     const at = navigation;
@@ -1916,10 +2064,8 @@ function branchButton(item, side = "assistant") {
 function turnInputs(item) {
   const references = item.reference_images || (item.reference_image ? [item.reference_image] : []);
   const uploads = item.meta?.attachments;
-  const showBase = item.init_image && item.init_image !== item.meta?.parent + ".png";
-  const files = uploads ?? (showBase ? [item.init_image, ...references] : references);
-  // Wait for the server to resolve the parent's image before assigning slots.
-  const firstNumber = uploads ? item.meta.first_number ?? (item.canvas_pending ? null : 1) : showBase ? 1 : 2;
+  const files = uploads ?? [];
+  const firstNumber = item.meta?.first_number ?? (item.canvas_pending ? null : 1);
   return {references, uploads, files, firstNumber};
 }
 
@@ -1936,8 +2082,21 @@ function userMessage(item, references, parent, firstNumber) {
   const row = el("div", "msg user");
   if (item.status === "done") row.append(branchButton(item,"user"));
   const bubble = el("div", "bubble");
+  if (item.action === "upscale" && item.init_image) {
+    const img = new Image();
+    img.className = "sent-attachment";
+    img.src = referenceUrl(item.init_image) + "&thumbnail=1";
+    img.alt = "Source for " + upscaleName(item);
+    bubble.classList.add("upscale-request");
+    bubble.append(canvasButton(img,item.init_image.slice(0,-4),parent));
+    references = [];
+  }
   const strip = el("div", "sent-refs");
   references.forEach((attachment, index) => {
+    if (item.missing_attachments?.includes(attachment)) {
+      strip.append(el("span", "muted", "Image " + (firstNumber + index) + " unavailable"));
+      return;
+    }
     const img = new Image();
     img.className = "sent-attachment";
     const number = firstNumber === null ? null : firstNumber + index;
@@ -1971,8 +2130,8 @@ function regenerateButton(item, parent) {
   button.setAttribute("aria-haspopup","dialog");
   button.onclick = () => imageActions.choose({
     title: "Regenerate",
-    description: "Keep the same seed and change creative freedom." + (current ? " Currently " + current.text + "." : ""),
-    choices: freedomOptions.map(o => ({value: o.value, label: o.text + " · " + o.title, disabled: o === current})),
+    description: "Keep the same seed and pick a creative freedom level." + (current ? " Currently " + current.text + "." : ""),
+    choices: freedomOptions.map(o => ({value: o.value, label: o.text + " · " + o.title, preferred: o !== current})),
     confirm: value => "Regenerate at " + freedomOptions.find(o => o.value === value).text,
     submit: async level => {
       const origin = openThreadId;
@@ -2003,32 +2162,28 @@ function describeDownload(link,id,width,height) {
   link.setAttribute("aria-label",link.title);
 }
 
-function resultActions(item, description, details, image, parent) {
+function resultActions(item, description, details, parent) {
   const bar = el("div","result-bar");
   const edit = el("button","edit-action","Edit");
   edit.prepend(icon("edit"));
   edit.setAttribute("aria-haspopup","dialog");
   edit.onclick = () => openImage(edit,item.image_url,description,item.id,parent);
-  const files = imageFileControls(item.id, () => openImage(more,item.image_url,description,item.id,parent,true));
-  const download = files.querySelector("a");
   const more = el("button","more-button");
   more.append(icon("more"));
   more.title = "More image actions";
   more.setAttribute("aria-label",more.title);
   const menu = el("div","result-menu");
-  bindResultMenu(more,menu);
-  menu.append(branchButton(item), files.querySelector("button"));
+  bindPopoverMenu(more,menu);
+  const fullSize = $("imageFiles").content.querySelector("button").cloneNode(true);
+  fullSize.onclick = () => openImage(more,item.image_url,description,item.id,parent,true);
+  menu.append(fullSize);
   bar.append(edit);
   const actions = imageActions.controls(item,parent);
   for (const action of Array.from(actions.children)) {
-    if (action.dataset.action === "variations") {
-      const compact = action.cloneNode(true);
-      compact.className = "compact-only";
-      compact.onclick = action.onclick;
-      menu.append(compact);
-      action.prepend(icon("versions"));
-      bar.append(action);
-    } else if (action.dataset.action === "compare") bar.append(action);
+    const name = action.dataset.action;
+    if (name === "expand") action.prepend(icon("expand"));
+    if (name === "variations") action.prepend(icon("versions"));
+    if (name === "expand" || name === "compare") bar.append(action);
     else menu.append(action);
   }
   if (item.creative_freedom) menu.append(regenerateButton(item,parent));
@@ -2046,8 +2201,8 @@ function resultActions(item, description, details, image, parent) {
     toggle.setAttribute("aria-expanded",String(!details.hidden));
     if (!details.hidden) details.scrollIntoView({block:"nearest"});
   };
-  resolutions.mount(item,bar,download,image,caption);
-  bar.append(files.querySelector(".download"),more,menu,toggle);
+  resolutions.mount(item,bar,openThreadId);
+  bar.append(branchButton(item),more,menu,toggle);
   return bar;
 }
 function closeMenus() {
@@ -2123,25 +2278,6 @@ function appendReply(content, item) {
     actions.append(button);
     return button;
   }
-  if (isLastReply(item.id)) {
-    for (const {label, thumbnail, preview, request} of replyButtons(item)) {
-      if (preview) {
-        const details = el("details", "proposal-preview");
-        const instruction = el("p");
-        instruction.textContent = preview;
-        details.append(el("summary", "", request.mode === "edit" ? "View proposed edit" : "View image prompt"),
-                       instruction);
-        content.append(details);
-      }
-      const button = addAction(label, () => sendChat(request));
-      if (thumbnail) {
-        const img = new Image();
-        img.alt = "";
-        img.src = referenceUrl(thumbnail) + "&thumbnail=1";
-        button.prepend(img);
-      }
-    }
-  }
   const copy = addAction("Copy", async () => {
     try {
       await navigator.clipboard.writeText(item.reply);
@@ -2159,9 +2295,11 @@ function appendReply(content, item) {
   copy.prepend(icon("copy"));
   actions.append(branchButton(item));
   content.append(actions);
+  const decided = decisionLine(item);
+  if (decided) content.append(decided);
 }
 
-function appendSavedTurn(turns, item, parent) {
+function appendSavedTurn(turns, item, parent, priority) {
   const message = savedPrompt(item);
   const {references, uploads, files, firstNumber} = turnInputs(item);
   turns.appendChild(userMessage(item, files, parent, firstNumber));
@@ -2174,6 +2312,10 @@ function appendSavedTurn(turns, item, parent) {
     appendReply(content, item);
     return;
   }
+  if (item.image_missing) {
+    content.append(el("p", "muted", "Image unavailable. The saved PNG is missing."));
+    return;
+  }
   if (!item.image_url) {
     appendJobStatus(content, item);
     return;
@@ -2181,9 +2323,9 @@ function appendSavedTurn(turns, item, parent) {
   const trace = el("div","trace");
   trace.hidden = true;
   {
-    const method = item.meta?.variation_of ? "Variation" : {edit: "Edited source image", selection: "Edited selected area",
+    const method = item.unchanged ? "Image unchanged" : item.meta?.variation_of ? "Variation" : {edit: "Edited source image", selection: "Edited selected area",
       expand: item.selection_bounds ? "Expanded selection" : "Expanded canvas", upscale: upscaleName(item),
-      compose: "Created from references", recreate: "Recreated scene from reference"}[item.edit_method] || "Image rendered";
+      redraw: "Redrew whole image", compose: "Created from references", recreate: "Recreated scene from reference"}[item.edit_method] || "Image rendered";
     const dimensions = item.width && item.height ? " · " + item.width + " × " + item.height : "";
     const level = freedomOptions.find(o => o.value === item.creative_freedom);
     const duration = Number.isFinite(item.duration_ms) ? Math.round(item.duration_ms/1000) + "s" : "";
@@ -2213,8 +2355,7 @@ function appendSavedTurn(turns, item, parent) {
         img.loading = "lazy";
         img.src = referenceUrl(name) + "&thumbnail=1";
         const caption = el("figcaption");
-        const role = item.meta?.style_reference === i + 1 ? " · Style" :
-          !i && item.edit_method === "edit" ? " · Canvas" : "";
+        const role = !i && item.edit_method === "edit" ? " · Canvas" : "";
         caption.textContent = "Image " + (i + 1) + role;
         figure.append(img, caption);
         inputs.append(figure);
@@ -2231,28 +2372,35 @@ function appendSavedTurn(turns, item, parent) {
     trace.append(reuse);
   }
   const card = el("div", "imgcard");
-  const img = new Image();
-  img.className = "loaded";
-  img.loading = "lazy";
-  img.alt = message;
-  img.src = item.image_url;
   if (item.width && item.height) {
-    img.style.aspectRatio = item.width + " / " + item.height;
     card.style.setProperty("--image-width","min(" + item.width + "px, " + (62 * item.width / item.height) + "dvh)");
   }
-  const frame = canvasButton(img,item.id,parent,"frame");
-  const failed = el("button","","Image unavailable · Try again");
-  failed.hidden = true;
-  img.onerror = () => { frame.hidden = true; failed.hidden = false; };
-  failed.onclick = () => { failed.hidden = true; frame.hidden = false; img.src = item.image_url; };
-  card.append(frame,failed,resultActions(item,message,trace,img,parent),trace);
+  const {frame, retry} = resultImage(item, message, parent, priority);
+  if (item.unchanged) {
+    card.append(el("p", "muted", "The model returned the original image unchanged. Try describing the change more specifically."));
+  }
+  card.append(frame, retry, resultActions(item,message,trace,parent),trace);
+  const decided = decisionLine(item);
+  if (decided) content.appendChild(decided);
   content.appendChild(card);
 }
 
 // The backend owns the queue. Selection and drafts stay local to this tab.
 function shortStatus(item) {
   const active = {pending: "Thinking", chat: "Writing", edit: "Editing", upscale: "Upscaling"}[item.action] || "Generating";
-  return { queued: "Queued", running: active, error: "Failed" }[item.status] || "";
+  return { queued: "Queued", running: active, error: item.error_code === "stopped" ? "Stopped" : "Failed" }[item.status] || "";
+}
+
+function showUpscaleStatus(node, item) {
+  const {value, max} = item.progress || {};
+  const pending = Number(node.dataset.waiting) - Number(item.status === "queued");
+  let state = shortStatus(item) || "Ready";
+  if (item.status === "running") {
+    state = max ? (item.phase === "upscale" ? "Tile " : "Step ") + value + "/" + max
+      : item.phase === "loading_model" ? "Loading" : item.phase === "save" ? "Saving" : "Upscaling";
+  }
+  node.textContent = upscaleName(item) + " · " + state + (pending > 0 ? " · +" + pending : "");
+  node.title = node.textContent + " · " + item.width + " × " + item.height;
 }
 
 function jobLabel(item) {
@@ -2262,7 +2410,7 @@ function jobLabel(item) {
   const label = item.stages?.find(stage => stage.id === item.phase)?.label || "Generating";
   const { value, max, unit } = item.progress || {};
   if (unit === "tokens") return label + " · " + value + " tokens";
-  if (max > 0) return label + " · step " + value + " of " + max;
+  if (max > 0) return label + (item.phase === "upscale" ? " · tile " : " · step ") + value + " of " + max;
   return label;
 }
 
@@ -2273,7 +2421,120 @@ function updateElapsed(node) {
 }
 setInterval(() => thread.querySelectorAll(".job-elapsed").forEach(updateElapsed), 1000);
 
+// What the app decided to do with a message, and the one control that corrects it.
+// The correction sends the same message again with the user's choice as a fact.
+const correcting = new Set();
+
+function threadPictures(item) {
+  const names = [];
+  for (let turn = item, seen = new Set(); turn && !seen.has(turn.id); turn = galleryItems.get(turn.meta?.parent)) {
+    seen.add(turn.id);
+    if (turn !== item && turn.image_url) names.push(turn.id + ".png");
+    names.push(...(turn.meta?.attachments || []));
+  }
+  return [...new Set(names)];
+}
+
+function decisionLine(item) {
+  if (!item.decision || !item.meta?.message || item.meta.command) return null;
+  const words = item.action === "chat" || item.action === "pending";
+  const editing = item.action === "edit";
+  const used = words ? [] : [item.init_image, ...(item.reference_images || [])].filter(Boolean);
+  const thumb = name => {
+    const img = new Image();
+    img.alt = "";
+    img.src = referenceUrl(name) + "&thumbnail=1";
+    return img;
+  };
+  const line = el("div", "decision");
+  line.id = "decision-" + item.id;
+  // A stopped message, or one the app could not place on a picture, shows the choices at once.
+  const open = item.error_code === "stopped" || item.decision === "unclear";
+  if (!correcting.has(item.id) && !open) {
+    line.append(el("strong", "", words ? "Answered in words" : editing ? "Changing" : used.length ? "New picture from" : "New picture"));
+    used.forEach((name, i) => {
+      if (editing && i === 1) line.append("with");
+      line.append(thumb(name));
+    });
+    if (!words && item.meta.render_prompt) {
+      const request = el("span", "request");
+      request.textContent = "“" + item.meta.render_prompt + "”";
+      request.title = item.meta.render_prompt;
+      line.append(request);
+    }
+    const wrong = el("button", "", "Not this");
+    wrong.type = "button";
+    wrong.onclick = async () => {
+      correcting.add(item.id);
+      if (item.status === "queued" || item.status === "running") {
+        // Stopping changes the job, which draws this turn again with the choices open.
+        await fetch("/api/stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({job: item.id})});
+        poll();
+      } else line.replaceWith(decisionLine(item));
+    };
+    line.append(wrong);
+    return line;
+  }
+  line.classList.add("correct");
+  const send = async (mode, image) => {
+    const [width, height] = dimensions();
+    const references = (item.meta.attachments || []).filter(name => name !== item.meta.opened && name !== image);
+    const sentDraft = draftKey;
+    try {
+      const made = await enqueue("chat", {
+        message: item.meta.message, mode, parent: item.meta.parent ?? null,
+        // Words about an opened picture are still about that picture.
+        image_id: (image || (mode === "chat" && item.meta.opened) || undefined)?.slice(0, -4),
+        reference_image_ids: references.map(name => name.slice(0, -4)),
+        edit_size: item.edit_size, lora: item.lora, creative_freedom: item.creative_freedom, width, height
+      });
+      correcting.delete(item.id);
+      if (draftKey === sentDraft) draftKey = made.id;
+      loadThread(chainOf(made.id), {startId: made.id});
+    } catch (err) { chat.showError(err); }
+  };
+  const question = el("span");
+  question.textContent = "What did you mean by “" + item.meta.message + "”?";
+  const row = el("div", "row");
+  const option = (label, mode) => {
+    const button = el("button", "", label);
+    button.type = "button";
+    button.onclick = () => send(mode);
+    row.append(button);
+  };
+  if (!words || open) option("Answer in words", "chat");
+  if (item.action !== "generate" || open) option("New picture", "generate");
+  if (!open) {
+    const keep = el("button", "", "Cancel");
+    keep.type = "button";
+    keep.onclick = () => { correcting.delete(item.id); line.replaceWith(decisionLine(item)); };
+    row.append(keep);
+  }
+  line.append(question, row);
+  const others = threadPictures(item).filter(name => !(editing && item.status === "done" && name === item.init_image)).slice(0, 8);
+  if (others.length) {
+    const picks = el("div", "row");
+    for (const name of others) {
+      const pick = el("button", "pick");
+      pick.type = "button";
+      pick.title = "Change this picture";
+      pick.setAttribute("aria-label", pick.title);
+      pick.append(thumb(name));
+      pick.onclick = () => send("edit", name);
+      picks.append(pick);
+    }
+    line.append(el("span", "", "Or change a picture"), picks);
+  }
+  return line;
+}
+
 function appendJobStatus(content, item) {
+  if (item.error_code === "stopped") {
+    content.append(el("p", "muted", "Stopped."));
+    const choices = decisionLine(item);
+    if (choices) content.append(choices);
+    return;
+  }
   if (item.status === "error") {
     const error = el("div", "errnote");
     error.setAttribute("role","alert");
@@ -2323,16 +2584,25 @@ function appendJobStatus(content, item) {
     trace.append(stage, bar, el("span", "job-method"));
   }
   details.append(summary, trace);
+  const decided = language ? null : decisionLine(item);
+  if (decided) content.appendChild(decided);
   content.appendChild(details);
   updateJobStatus(details, item);
-  if (item.status === "running" && !language) {
+  if (item.status === "running" && !language && item.action !== "upscale") {
     const card = el("div", "imgcard");
-    const frame = el("div", "frame skeleton");
-    if (item.width && item.height) card.style.setProperty("--image-width","min(" + item.width + "px, " + (62 * item.width / item.height) + "dvh)");
-    frame.style.aspectRatio = (item.width || 1) + " / " + (item.height || 1);
-    card.appendChild(frame);
+    card.id = "waiting-" + item.id;
+    card.appendChild(el("div", "frame skeleton"));
     content.appendChild(card);
+    sizeWaitingBox(card, item);
   }
+}
+
+// The waiting box has the shape of the picture being made. It stays hidden until the server reports that size.
+function sizeWaitingBox(card, item) {
+  card.hidden = !(item.width && item.height);
+  if (card.hidden) return;
+  card.style.setProperty("--image-width","min(" + item.width + "px, " + (62 * item.width / item.height) + "dvh)");
+  card.firstElementChild.style.aspectRatio = item.width + " / " + item.height;
 }
 
 function updateJobStatus(details, item) {
@@ -2344,7 +2614,7 @@ function updateJobStatus(details, item) {
   if (index < 0) return;
   const {value, max} = item.progress || {};
   const method = {edit: "Editing source image", selection: "Editing selected area",
-    expand: "Expanding canvas", upscale: "Upscaling"}[item.edit_method] || "";
+    expand: "Expanding canvas", upscale: upscaleName(item)}[item.edit_method] || "";
   if (method) details.querySelector(".job-method").textContent = method + " · " + item.width + " × " + item.height;
   const stageText = "Stage " + (index + 1) + " of " + item.stages.length;
   details.querySelector(".stage-count").textContent = stageText;
@@ -2362,18 +2632,20 @@ function renderJobChanges(changes) {
   let visibleChanged = false;
   let galleryChanged = false;
   for (const {prev, item} of changes) {
-    const source = resolutions.source(item);
-    if (source) {
-      resolutions.update(item);
-      if (galleryItems.has(source)) continue;
-    }
+    if (item.action === "upscale") resolutions.update(item);
     // The first history and queue snapshots share one library render in onReady.
     if (!historyLoaded && !latestId) continue;
     if (item.image_url && !prev?.image_url) galleryChanged = true;
     if (historyLoaded && prev?.status !== item.status && (prev || item.status === "queued")) {
-      if (prev && item.status === "done" && (gallery.active || !$("turn-" + item.id))) ready.add(item.id);
-      const message = {done:item.image_url ? "Image ready" : "Reply ready",error:"Request failed",queued:"Queued"};
-      if (message[item.status]) $("announcer").textContent = message[item.status];
+      if (prev && item.status === "done" && (gallery.active || !$("turn-" + item.id))) {
+        ready.add(item.id);
+        if (item.action === "upscale" && !dialog.open) {
+          notice(upscaleName(item) + " ready", "View in chat", () => openJob(item, true));
+        }
+      }
+      const message = {done:item.unchanged ? "Image unchanged" : item.image_url ? "Image ready" : "Reply ready",error:"Request failed",queued:"Queued"};
+      if (message[item.status]) $("announcer").textContent =
+        (item.action === "upscale" ? upscaleName(item) + " · " : "") + message[item.status];
     }
     const details = $("job-" + item.id);
     const reply = $("reply-" + item.id);
@@ -2387,8 +2659,12 @@ function renderJobChanges(changes) {
       const stick = isNearBottom();
       reply.textContent = item.reply;
       if (stick) scrollDown(true);
-    } else if (details) {
-      updateJobStatus(details, item);
+    } else {
+      if (details) updateJobStatus(details, item);
+      const waiting = $("waiting-" + item.id);
+      if (waiting) sizeWaitingBox(waiting, item);
+      const activity = $("activity-" + item.id);
+      if (activity) showUpscaleStatus(activity, item);
     }
   }
   if (galleryChanged) gallery.refresh();
@@ -2411,9 +2687,7 @@ const {enqueue: queueRequest, poll} = createJobQueue({
     const saved = !navigation && galleryItems.get(restoreVersion);
     restoreVersion = null;
     const chain = saved && chainOf(saved.id);
-    const source = saved && !chain && resolutions.source(saved);
     if (chain) loadThread(chain, {startId:saved.id});
-    else if (source) loadThread(chainOf(source), {startId:source});
     else renderLibrary($("gsearch").value.trim().toLowerCase());
   },
   onConnection(connected) {
@@ -2434,15 +2708,17 @@ async function submitImageEdit() {
   const message = editor.field.value.trim();
   if (!target || !message || target.sending || editor.uploading || editor.referenceNotice()) return;
   target.sending = true;
+  const branchOrigin = editBranch.origin;
+  $("editBranch").disabled = true;
   editor.updateButton();
   try {
-    const item = await enqueue("edit", {
-      message, image_id: target.source, parent: target.parent, reference_image_ids: editor.attachments.map(ref => ref.id),
-      ...editor.editOptions, selection: selectionEditor.value
+    const item = await enqueue("chat", {
+      message, mode: "auto", image_id: target.source, parent: target.parent, reference_image_ids: editor.attachments.map(ref => ref.id),
+      ...editor.editOptions, seed: parseSeed(editor.editOptions.seed), selection: selectionEditor.value, branch_origin: branchOrigin
     });
     if (editTarget === target) {
       const origin = target.origin;
-      if (origin && draftKey === origin.key && chat.attachments === origin.attachments && input.value === origin.seed.text) {
+      if (!branchOrigin && origin && draftKey === origin.key && chat.attachments === origin.attachments && input.value === origin.initialDraft.text) {
         chat.setText("");
         chat.setAttachments();
         chat.setEditOptions();
@@ -2450,37 +2726,37 @@ async function submitImageEdit() {
         updateComposer();
       }
       closeEditor(true);
-      if (gallery.active) showQueued(item);
-      else loadThread(chainOf(item.id), {startId: item.id});
+      showImageJob(item, branchOrigin);
     }
   } catch (err) {
     if (editTarget === target) editor.showError(err);
   } finally {
     target.sending = false;
+    $("editBranch").disabled = false;
     editor.updateButton();
   }
 }
 
 function send() { return sendChat(); }
 
-async function sendChat(shortcut) {
+async function sendChat() {
   const draft = captureDraft();
-  const message = shortcut?.message || draft.text.trim();
+  const message = draft.text.trim();
   const origin = openThreadId;
   if (!message || submitting.has(origin) || chat.uploading) return;
   const selectedAtSend = navigation, sentDraft = draftKey;
-  const attachments = shortcut ? [] : draft.attachments;
-  const mode = shortcut?.mode || draft.mode;
+  const attachments = draft.attachments;
+  const mode = draft.mode;
   const {parentId, base, pending} = chatTarget();
-  if (!shortcut && chat.referenceNotice()) return;
-  if (mode === "edit" && !shortcut?.accept_offer && !base && !pending && !attachments.length) {
+  if (chat.referenceNotice()) return;
+  if (mode === "edit" && !base && !pending && !attachments.length) {
     chat.showError("Attach an image or open one from Gallery to edit it.");
     return;
   }
-  const layout = shortcut ? null : activeLayout(mode, {base, pending}, attachments);
+  const layout = activeLayout(mode, {base, pending}, attachments);
   const [w, h] = dimensions();
   const payload = {
-    message, mode, parent: parentId, layout, accept_offer: shortcut?.accept_offer, choice_id: shortcut?.choice_id,
+    message, mode, parent: parentId, layout,
     edit_size: draft.edit_size, lora: draft.lora, creative_freedom: draft.freedom,
     width: w, height: h,
     reference_image_ids: attachments.map(ref => ref.id)
@@ -2488,9 +2764,9 @@ async function sendChat(shortcut) {
   submitting.add(origin);
   chat.updateButton();
   try {
+    if (mode !== "chat") payload.seed = parseSeed(draft.seed);
     const item = await enqueue("chat", payload);
-    // Quick actions carry their own intent and leave an unsent draft intact.
-    const submitted = shortcut ? null : {...draft, layout};
+    const submitted = {...draft, layout};
     if (draftKey === sentDraft) {
       if (submitted) restoreDraft(remainingDraft(captureDraft(), submitted));
       if (selectedAtSend === navigation) {

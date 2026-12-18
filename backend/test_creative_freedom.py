@@ -12,53 +12,18 @@ import server
 
 
 class FreedomTests(unittest.TestCase):
-    def test_stages_keep_reference_and_layout_paths(self):
-        def steps(prompt, editing=False, level=freedom.DEFAULT):
-            return [s["id"] for s in engine46.render_stages(prompt, editing, level)]
+    def test_every_written_prompt_loads_the_adapter(self):
+        def steps(prompt, editing=False):
+            return [s["id"] for s in engine46.render_stages(prompt, editing)]
 
-        self.assertEqual(freedom.DEFAULT, "low")
-        self.assertNotIn("load_adapter", steps("a house"))
-        self.assertIn("prepare_instruction", steps("a house"))
-        for level in ("medium", "high"):
-            self.assertIn("load_adapter", steps("a house", level=level))
-        for level in freedom.LEVELS:
-            self.assertIn("load_adapter", steps("new roof", True, level))
-            self.assertNotIn("prepare_instruction", steps('{"high_level_description":"house"}', level=level))
-            self.assertNotIn("prepare_instruction", steps('{"instruction_caption":{}}', True, level))
+        self.assertEqual((freedom.LEVELS, freedom.DEFAULT), (("low", "high"), "low"))
+        for editing in (False, True):
+            self.assertIn("load_adapter", steps("a house", editing))
+            self.assertIn("prepare_instruction", steps("a house", editing))
+        self.assertNotIn("prepare_instruction", steps('{"high_level_description":"house"}'))
+        self.assertNotIn("prepare_instruction", steps('{"instruction_caption":{}}', True))
 
-    def test_numbered_choice_preserves_style_without_other_ideas(self):
-        history = [["user", "Give me three ideas for a charcoal drawing."],
-                   ["assistant", "Try these\n\n1. **Forest**\nMisty woods.\n\n2. A beach.\n\n3. A train.\n\n"
-                                 "Use hard shadows.\n\nWant a prompt?"]]
-        selected = freedom.selected_idea("#1", history)
-        self.assertIn("charcoal", selected)
-        self.assertIn("Misty woods", selected)
-        self.assertIn("Use hard shadows", selected)
-        self.assertNotIn("beach", selected)
-        self.assertNotIn("train", selected)
-        self.assertNotIn("Want a prompt?", freedom.selected_idea("Render 3.", history))
-        self.assertIsNone(freedom.selected_idea("2 but at sunset", history))
-        self.assertIsNone(freedom.selected_idea("7", history))
-        self.assertIsNone(freedom.selected_idea("1", []))
-
-    def test_quoted_idea_titles_and_list_items_stay_literal(self):
-        history = [["user", "Suggest titles"], ["assistant", '1. "Day One"\n2. "Images 1 and 2"']]
-        selected = freedom.selected_idea('Render the second idea with "image 7" below.', history)
-        self.assertIn('"Images 1 and 2"', selected)
-        self.assertNotIn("Day One", selected)
-
-    def test_direct_protects_literal_text(self):
-        ask = Mock(return_value="SCENE|A red sign\nBACKGROUND|Cream\nOBJECT|Small clock\n"
-                                "LETTERING|OPEN|At the top\nLETTERING|Extra|Above it")
-        description = json.loads(freedom.direct(ask, 'A sign reading "OPEN"', 512, 768, None))
-        parts = description["compositional_deconstruction"]["elements"]
-        self.assertEqual([p["text"] for p in parts if p["type"] == "text"], ["OPEN"])
-        spoken = json.loads(freedom.direct(ask, 'A voice whispers “OPEN” behind a door.', 512, 768, None))
-        self.assertFalse(any(e["type"] == "text" for e in spoken["compositional_deconstruction"]["elements"]))
-        self.assertEqual(freedom.compact_description("A cat", "invalid reply", False),
-                         {"high_level_description": "A cat"})
-
-    def test_medium_calls_just_the_caption_pass(self):
+    def test_low_calls_just_the_caption_pass(self):
         from types import SimpleNamespace
         ig = SimpleNamespace(magic_prompt_aspect_ratio=lambda w, h: "4:3",
                              MAGIC_PROMPT_T2I_CAPTION="caption only", ELEMENT_KEYS=["type", "desc"],
@@ -94,9 +59,9 @@ class RegenerationTests(unittest.TestCase):
 
     def test_reuse_prompt_settings_and_parent(self):
         self.write(self.first)
-        replay = server.regeneration_request(self.first["id"], "medium")
+        replay = server.regeneration_request(self.first["id"], "high")
         self.assertEqual(replay["instruction"], "A blue bird.")
-        self.assertEqual(replay["creative_freedom"], "medium")
+        self.assertEqual(replay["creative_freedom"], "high")
         for name in ("seed", "width", "height", "lora"):
             self.assertEqual(replay[name], self.first[name])
         self.assertEqual(replay["meta"]["message"], "1")

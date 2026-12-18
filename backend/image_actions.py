@@ -152,10 +152,7 @@ def expansion_latent(source, margins, grid, vae):
 
 def expansion_prompt(margins, prompt):
     edges = " and ".join(side for side in SIDES if margins[side])
-    return (f"Zoom out and extend image 1 beyond its {edges} edges. "
-            "Extend the existing scene naturally all the way to the edges. Match perspective, lighting, "
-            "colors and texture across every edge. Preserve the existing image at its exact position and scale. "
-            "Do not add a frame, text, mirror reflections or duplicate the subject. " + prompt).strip()
+    return f"Zoom out and extend image 1 beyond its {edges} edges. {prompt}".strip()
 
 
 def finish_expansion(source, rendered, margins):
@@ -217,15 +214,17 @@ def requests_for(directory, route, body):
     image_id = body.get("image_id")
     filename, size = source_image(directory, image_id)
     item = next(conversation.ancestors(directory, image_id), None)
-    # Enlargements belong to the shared file. New renders of an inherited
-    # image belong to the conversation in which the user requested them.
     parent = body.get("parent")
     branch = (conversation.branch_parent(directory, parent)
               if item and parent != image_id and route != "/upscale" else None)
     if route == "/variations":
-        count = body.get("count", 2)
-        if type(count) is not int or count not in (2, 4):
-            raise ValueError("Choose 2 or 4 variations.")
+        count = body.get("count", 1 if "seed" in body else 2)
+        if type(count) is not int or count not in (1, 2, 4):
+            raise ValueError("Choose one seeded variation or 2 or 4 random variations.")
+        if count == 1:
+            seed = body.get("seed")
+            if type(seed) is not int or not 0 <= seed < 2**53:
+                raise ValueError("Enter a whole-number seed from 0 to 9007199254740991.")
         if not item or (item.get("width"), item.get("height")) != size:
             raise ValueError("Variations require a saved result with its original dimensions.")
         settings = variant(item)
@@ -239,12 +238,13 @@ def requests_for(directory, route, body):
         if settings["lora"] and settings["lora"] not in engine46.available_loras():
             raise ValueError("The original LoRA is unavailable.")
         if base:
-            settings.update(edit_method=item.get("edit_method") or "edit")
+            settings.update(edit_method="compose" if item.get("edit_method") == "compose" else "edit")
         elif item.get("creative_freedom"):
             settings.update(creative_freedom=item["creative_freedom"])
         settings.update(action=item.get("action") or ("edit" if base else "generate"),
-                        stages=engine46.render_stages(settings["instruction"], bool(base)),
-                        reference_image=extras[0] if extras else None, variation=True)
+                        stages=engine46.render_stages(settings["instruction"], bool(base)), variation=True)
+        if count == 1:
+            return [dict(settings, seed=seed)]
         excluded = {item.get("seed")}
         batch = []
         for _ in range(count):
@@ -253,7 +253,10 @@ def requests_for(directory, route, body):
             batch.append(dict(settings, seed=seed))
         return batch
 
-    if item:
+    # An upscale appends to the conversation. Its input can be an older image.
+    if item and route == "/upscale":
+        parent = parent or image_id
+    elif item:
         parent = branch or image_id
     if parent is not None and not item and not next(conversation.ancestors(directory, parent), None):
         raise ValueError("Previous turn not found.")
@@ -263,7 +266,8 @@ def requests_for(directory, route, body):
         factor = body.get("factor")
         mode = body.get("upscale_mode", "natural")
         w, h = upscale_size(size, factor, mode)
-        meta["message"] = f"{mode.capitalize()} upscale {factor}×"
+        # The label is the app's name for this button's action. Nobody typed it.
+        meta.update(message=f"{mode.capitalize()} upscale {factor}×", command="upscale")
         settings.update(action="upscale", edit_method="upscale", upscale_mode=mode,
                         width=w, height=h, factor=factor)
         if mode == "creative":
@@ -288,6 +292,8 @@ def requests_for(directory, route, body):
     if not isinstance(prompt, str) or len(prompt) > 16000:
         raise ValueError("Describe the new area in up to 16,000 characters.")
     meta["message"] = prompt.strip() or ("Expand selection" if selection else "Expand canvas")
+    if not prompt.strip():
+        meta["command"] = "expand"
     instruction = expansion_prompt(margins, prompt.strip())
     return [dict(settings, action="edit", edit_method="expand", expansion=margins,
                  instruction=instruction, stages=engine46.render_stages(instruction, True),

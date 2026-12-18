@@ -44,6 +44,11 @@ class LocalService(unittest.TestCase):
         route = "/upload?draft=1" if draft else "/upload"
         return self.http(route, buf.getvalue())["image_id"]
 
+    @staticmethod
+    def render_image(**options):
+        Image.new("RGB", (options["width"], options["height"])).save(options["output_path"])
+        return {}
+
     def run_turn(self, body, session):
         submitted = self.http("/chat", body)
         self.assertTrue(submitted["item"]["canvas_pending"])
@@ -52,8 +57,22 @@ class LocalService(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as log:
             server.process_job(server.jobs[key], session)
         event = json.loads(log.getvalue())
+        self.last_event = event
         self.assertEqual(event["job"], key)
-        self.assertNotIn(body["instruction"], log.getvalue())
+        # A picker answer like 1 also occurs in timestamps and hex job IDs.
+        self.assertNotIn("instruction", event)
+        self.assertNotIn("message", event)
+        self.assertNotIn(json.dumps(body["instruction"]), log.getvalue())
+        if not body["instruction"].isdecimal():
+            # A short reply can be part of a fixed field name (e.g. last_phase).
+            # Check the actual values for embedded prompt text, including nested data.
+            def check_values(value):
+                if isinstance(value, str):
+                    self.assertNotIn(body["instruction"], value)
+                elif isinstance(value, (dict, list)):
+                    for item in value.values() if isinstance(value, dict) else value:
+                        check_values(item)
+            check_values(event)
         self.assertNotIn("reply", event)
         result = self.http("/job/" + key)
         self.assertFalse(result["canvas_pending"])
@@ -87,6 +106,141 @@ class LibraryTests(LocalService):
                 result = server.render_job(job, Mock(), Mock(), Mock())
                 self.assertEqual((result["renderer"], result["steps"]), (expected, steps))
                 self.assertEqual(generate.call_args.kwargs["backend"], expected)
+
+    def test_structured_jobs_require_permission_and_dispatch_once(self):
+        with patch.object(server.engine46, "generate", side_effect=self.render_image) as render:
+            for allowed in (False, True):
+                key = self.http("/generate", dict(instruction="A lake.", width=320, height=320))["job_id"]
+                self.assertEqual(key, server.job_queue.get_nowait())
+                job = server.jobs[key]
+                if not allowed:
+                    del job["meta"]["permission"]
+                with self.subTest(authorized=allowed), redirect_stderr(io.StringIO()):
+                    server.process_job(job, Mock())
+                    server.process_job(job, Mock())
+                    if not allowed:
+                        render.assert_not_called()
+                        self.assertEqual(job["status"], "error")
+                        self.assertFalse((self.root / (key + ".png")).exists())
+                    else:
+                        render.assert_called_once()
+                        self.assertEqual(library.load(self.root, key)["meta"]["permission"], "authorized")
+                render.reset_mock()
+
+    def test_a_worker_answer_cannot_render_unknown_pictures_or_an_empty_instruction(self):
+        source, stranger = self.upload() + ".png", self.upload() + ".png"
+        for bad in (dict(images=[stranger]), dict(images=[]), dict(images=[source, source]), dict(instruction=" "),
+                    dict(action="upscale")):
+            with self.subTest(bad=bad), patch.object(server.engine46, "generate") as render:
+                session = Mock()
+                session.request.return_value = dict(dict(action="edit", decision="change", images=[source],
+                                                         instruction="Change contrast."), **bad)
+                _, result = self.run_turn(dict(instruction="Adjust contrast.", reference_images=[source]), session)
+                self.assertEqual(result["status"], "error")
+                render.assert_not_called()
+                self.assertNotIn("retry_of", result)
+
+    def test_a_reply_in_words_is_never_allowed_to_render(self):
+        session = Mock()
+        session.request.return_value = dict(action="chat", decision="words", reply="A lake at dawn.", offer="generate")
+        with patch.object(server.engine46, "generate") as render:
+            key, result = self.run_turn(dict(instruction="Describe a lake."), session)
+            self.assertEqual(result["status"], "done")
+            self.assertNotIn("permission", library.load(self.root, key)["meta"])
+            job = dict(server.jobs[key], status="queued", action="generate", instruction="A lake.", resolved=True)
+            with redirect_stderr(io.StringIO()):
+                server.process_job(job, Mock())
+            self.assertEqual(job["status"], "error")
+            render.assert_not_called()
+
+    def test_editor_chat_and_saved_history_share_image_numbers(self):
+        a, text = "a"*12, "b"*12
+        name = a + ".png"
+        Image.new("RGB", (320, 320)).save(self.root / name)
+        library.save(self.root, dict(id=a, action="generate", image="/image/"+name, meta={}))
+        library.save(self.root, dict(id=text, action="chat", reply="Looks good.", meta=dict(parent=a)))
+        session = Mock()
+        session.request.return_value = dict(decision="change", action="edit", images=[name], instruction="Darken it.")
+
+        for route in ("editor", "chat", "saved"):
+            with self.subTest(route=route), patch.object(server.engine46, "generate", side_effect=self.render_image):
+                body = dict(instruction="Darken it.", meta=dict(parent=text))
+                if route == "chat":
+                    session.reset_mock()
+                    key, _ = self.run_turn(body, session)
+                    self.assertEqual(session.request.call_count, 1)
+                    self.assertEqual(library.load(self.root, key)["meta"]["permission"], "authorized")
+                elif route == "editor":
+                    key = self.http("/edit", dict(body, init_image=name))["job_id"]
+                    self.assertEqual(server.job_queue.get_nowait(), key)
+                    with redirect_stderr(io.StringIO()):
+                        server.process_job(server.jobs[key], session)
+                    self.assertEqual(server.jobs[key]["meta"]["attachments"], [])
+                    self.assertEqual(session.request.call_count, 1)
+                    self.assertEqual(session.request.call_args.args[0]["pinned"], name)
+                    self.assertEqual(server.jobs[key]["meta"]["permission"], "authorized")
+                else:
+                    key = "d"*12
+                    Image.new("RGB", (320, 320)).save(self.root / (key+".png"))
+                    library.save(self.root, dict(id=key, action="edit", image="/image/"+key+".png",
+                                                 init_image=name, meta=dict(parent=text)))
+                saved = (self.root / (key+".json")).read_bytes()
+                server.jobs.clear()
+                branch = server.create_branch(dict(source=key))["item"]["id"]
+                for tip in (key, branch):
+                    req = server.conversation.context(self.root, dict(instruction="Edit image 2.", mode="auto",
+                        seed=1, meta=dict(parent=tip, attachments=[])))
+                    self.assertEqual(req["timeline"], [name, key+".png"])
+                    self.assertEqual(server.conversation.pictures(req), [name, key+".png"])
+                entry = next(i for i in self.http("/history")["items"] if i["id"] == key)
+                self.assertEqual(entry["meta"]["attachments"], [])
+                self.assertEqual((self.root / (key+".json")).read_bytes(), saved)
+
+    def test_replaying_an_explicit_edit_reuses_the_authorized_plan(self):
+        base = "a"*12 + ".png"
+        Image.new("RGB", (896, 896)).save(self.root / base)
+        body = dict(init_image=base, instruction="Darker", seed=321, edit_size="standard")
+        session = Mock()
+        session.request.return_value = dict(decision="change", action="edit", instruction="Darker", images=[base])
+        def run(**options):
+            key = self.http("/edit", dict(body, **options))["job_id"]
+            self.assertEqual(server.job_queue.get_nowait(), key)
+            with redirect_stderr(io.StringIO()):
+                server.process_job(server.jobs[key], session)
+            return server.public_job(server.jobs[key])
+
+        with patch.object(server.engine46, "generate", side_effect=InferenceError("out_of_memory", "test")):
+            failed = run()
+        self.assertEqual(failed["status"], "error")
+        with patch.object(server.engine46, "generate", side_effect=self.render_image) as render:
+            retried = run(**failed["retry"]["changes"], seed=900)
+        self.assertEqual(retried["status"], "done", retried.get("error"))
+        self.assertEqual(session.request.call_count, 1)
+        self.assertEqual((retried["seed"], retried["width"]), (321, 512))
+        self.assertEqual(render.call_args.kwargs["prompt"], body["instruction"])
+
+    def test_missing_result_keeps_its_place_in_history(self):
+        a, b, c = [x*12 for x in "abc"]
+        for key, parent in [(a,None),(b,a),(c,b)]:
+            if key != b:
+                (self.root / (key+".png")).touch()
+            library.save(self.root, dict(id=key, image="/image/"+key+".png", action="edit",
+                                         meta=dict(parent=parent, message="A change")))
+        history = {i["id"]: i for i in self.http("/history")["items"]}
+        self.assertEqual(set(history), {a,b,c})
+        self.assertEqual(history[c]["meta"]["parent"], b)
+        self.assertEqual(history[b]["meta"]["parent"], a)
+        self.assertTrue(history[b]["image_missing"])
+        self.assertFalse(history[b].get("image"))
+        self.assertIsNone(history[b]["canvas"])
+        req = server.conversation.context(self.root, dict(instruction="Change image 3.", mode="auto",
+            seed=1, meta=dict(parent=c, attachments=[])))
+        self.assertEqual(req["timeline"], [a+".png",None,c+".png"])
+        # Pictures are named by id, so a missing file leaves no gap to keep.
+        self.assertEqual(req["timeline"], [a+".png",None,c+".png"])
+        self.assertEqual(server.conversation.pictures(req), [a+".png",c+".png"])
+        (self.root / (b+".png")).touch()
+        self.assertTrue(next(i for i in self.http("/history")["items"] if i["id"] == b)["image"])
 
     def test_optional_model_reservation_released_on_failure_and_success(self):
         with patch.object(server.optional_models, "thinking") as manager:
@@ -177,30 +331,13 @@ class LibraryTests(LocalService):
             self.assertEqual(len(list(library.history(self.root))), 5)
             self.assertEqual({int(call.args[0].stem, 16) for call in read.call_args_list}, {0, 1, 2})
 
-    def test_discussion_before_an_offer_survives_branch_and_reload(self):
-        older, current = self.upload(), self.upload()
-        session = Mock()
-        session.request.return_value = dict(action="chat", reply="Two alternatives.", decision="critique",
-            focus_refs=dict(files=[older + ".png"], labels=[2]))
-        key, _ = self.run_turn(dict(instruction="Critique the second image",
-                                    reference_images=[current + ".png", older + ".png"]), session)
-        branch = self.http("/branch", {"source": key}, status=201)["item"]
-        server.jobs.clear()
-        session.request.return_value = dict(action="chat", reply="Tighter.", decision="recommend")
-        self.run_turn(dict(instruction="Which one?", meta=dict(parent=branch["id"])), session)
-        req = session.request.call_args.args[0]
-        self.assertEqual(req["focus_refs"], dict(files=[older + ".png"], labels=[2]))
-        self.assertEqual(req["active"], current + ".png")
-        self.assertIsNone(req["offer"])
-
     @patch.object(server, "RECENT_FINISHED", 2)
     def test_job_eviction_preserves_active_jobs_and_saved_turns(self):
         active = self.http("/chat", dict(instruction="Queued"))["job_id"]
         server.job_queue.get_nowait()
         stale = self.http("/jobs")["cursor"]
         session = Mock()
-        session.request.return_value = dict(action="chat", reply="A sunset", decision="prompt",
-                                            offer="generate", proposal="A sunset")
+        session.request.return_value = dict(action="chat", reply="A sunset", decision="words")
         key, job = self.run_turn(dict(instruction="Write a prompt."), session)
         self.http("/branch", {"source": key}, status=201)
         session.request.side_effect = InferenceError("worker_exit", "Stopped.")
@@ -215,7 +352,7 @@ class LibraryTests(LocalService):
         self.assertEqual(next_poll["items"], [])
         archived = self.http("/job/" + key)
         self.assertEqual(archived["status"], "done")
-        self.assertEqual(archived["suggested_actions"], job["suggested_actions"])
+        self.assertEqual(archived["reply"], "A sunset")
         self.assertIn(key, [item["id"] for item in self.http("/history")["items"]])
         self.http("/chat", dict(instruction="Continue", meta=dict(parent=key)))
 
@@ -248,83 +385,67 @@ class LibraryTests(LocalService):
             if expected:
                 (self.root / (expected + ".png")).unlink()
 
-    def test_proposal_survives_branch_and_reload(self):
-        canvas = self.upload()
-        files = [canvas + ".png"]
+    def test_a_reply_interrupted_while_being_written_is_not_saved(self):
+        def interrupted(request, *, on_phase, on_text):
+            on_phase("reply")
+            on_text("A red ball on a table.")
+            raise InferenceError("worker_exit", "Worker stopped.")
+
         session = Mock()
-        session.request.return_value = dict(action="chat", reply="Short answer", decision="followup",
-            offer="edit", proposal="Warm up the lights", offer_refs=dict(files=files, labels=[1]))
-        key, result = self.run_turn(dict(instruction="My private request", reference_images=files), session)
-        self.assertEqual(result["canvas"], canvas)
-        self.assertEqual(result["decision"], "followup")
-        suggestions = [{"type": "edit", "instruction": "Warm up the lights"}]
-        self.assertEqual(result["suggested_actions"], suggestions)
-        self.assertEqual(self.http("/jobs")["items"][0]["suggested_actions"], suggestions)
-        branch = self.http("/branch", {"source": key}, status=201)["item"]
-        self.assertEqual(branch["canvas"], canvas)
-        server.jobs.clear()
-        for item in self.http("/history")["items"]:
-            self.assertEqual(item["canvas"], canvas)
-            if item["id"] == key:
-                self.assertEqual(item["suggested_actions"], suggestions)
-        body = dict(instruction="Apply these changes", meta=dict(parent=branch["id"]), mode="edit", accept_offer=True)
-        self.http("/chat", dict(body, accept_offer="yes"), status=400)
-        self.http("/chat", dict(body, mode="chat"), status=400)
-        self.http("/chat", dict(body, meta={}), status=400)
-        session.request.return_value = dict(action="edit", decision="accept", images=files,
-                                            instruction="Warm up the lights")
-        with patch.object(server.engine46, "generate", return_value={}) as render:
-            child, result = self.run_turn(body, session)
-        req = session.request.call_args.args[0]
-        self.assertEqual(req["proposal"], "Warm up the lights")
-        self.assertTrue(req["accept_offer"])
-        self.assertEqual(req["focus_refs"]["files"], files)
-        self.assertEqual(render.call_args.kwargs["init_image"], str(self.root / files[0]))
-        self.assertEqual(result["canvas"], child)
-        self.assertEqual(result["decision"], "accept")
+        session.request.side_effect = interrupted
+        key, job = self.run_turn(dict(instruction="Write an image prompt"), session)
+        self.assertEqual((job["status"], job["error_code"]), ("error", "worker_exit"))
+        self.assertIsNone(library.load(self.root, key))
 
-    def test_picker_actions_survive_reload_and_exclude_other_inputs(self):
-        ids = [self.upload(), self.upload()]
-        files = [key + ".png" for key in ids]
+    def test_unchanged_edits_report_exact_pixel_equality_in_jobs_and_history(self):
+        source = self.upload()
+        name = source + ".png"
         session = Mock()
-        session.request.return_value = dict(action="chat", reply="Which image?", decision="edit",
-                                            choices=files, pending_instruction="Replace the background.")
-        key, result = self.run_turn(dict(instruction="Change this background", reference_images=files), session)
-        choices = [{"type": "select_image", "image_id": value} for value in ids]
-        self.assertEqual(result["suggested_actions"], choices)
-        server.jobs.clear()
-        self.assertEqual(self.http("/history")["items"][0]["suggested_actions"], choices)
-        body = dict(instruction="Image 2", meta=dict(parent=key), choice_id=ids[1])
-        for extra in (dict(choice_id=True), dict(meta={}), dict(mode="edit"), dict(accept_offer=True),
-                      dict(reference_images=files)):
-            self.http("/chat", dict(body, **extra), status=400)
-        session.request.return_value = dict(action="chat", reply="Received", decision="picker")
-        self.run_turn(body, session)
-        request = session.request.call_args.args[0]
-        self.assertEqual(request["choice_id"], ids[1])
-        self.assertEqual(request["choices"], files)
-        self.assertEqual(request["pending_instruction"], "Replace the background.")
+        session.request.side_effect = lambda *a, **kw: dict(action="edit", decision="edit", instruction="Darken it.", images=[name])
+        with patch.object(server.engine46, "generate") as renderer:
+            _, rejected = self.run_turn(dict(instruction="Darken it.", meta=dict(attachments=[name])), session)
+            self.assertEqual(rejected["status"], "error")
+            renderer.assert_not_called()
+        for same in (True, False):
+            def render(**params):
+                image = Image.new("RGB", (320, 320), "navy")
+                if not same:
+                    image.putpixel((0, 0), (0, 0, 127))
+                image.save(params["output_path"], compress_level=1)
+                return {}
+            with self.subTest(same=same), patch.object(server.engine46, "generate", side_effect=render):
+                key, result = self.run_turn(dict(instruction="Darken it.", seed=321,
+                                                 reference_images=[name]), session)
+                self.assertEqual(result["status"], "done", result.get("error"))
+                self.assertEqual(result["seed"], 321)
+                self.assertIs(result.get("unchanged", False), same)
+                for endpoint in ("/jobs", "/history"):
+                    record = next(entry for entry in self.http(endpoint)["items"] if entry["id"] == key)
+                    self.assertIs(record.get("unchanged", False), same)
 
-    def test_failed_optional_check_preserves_only_completed_replies(self):
-        for phase, status in [("reply", "error"), ("actions", "done")]:
-            def interrupted(request, *, on_phase, on_text):
-                on_phase("reply")
-                on_text("A red ball on a table.")
-                on_phase(phase)
-                raise InferenceError("worker_exit", "Worker stopped.")
+    def test_render_must_publish_the_expected_image_before_success(self):
+        session = Mock()
+        session.request.side_effect = lambda *a, **kw: dict(action="generate", decision="generate", instruction="A cat", images=[])
+        for output in ("absent", "truncated", "wrong size", "ok"):
+            def render(**params):
+                file = Path(params["output_path"])
+                if output == "truncated":
+                    file.write_bytes(b"\x89PNG")
+                elif output != "absent":
+                    size = 320 if output == "ok" else 128
+                    Image.new("RGB", (size, size)).save(file)
+                return {}
 
-            session = Mock()
-            session.request.side_effect = interrupted
-            key, job = self.run_turn(dict(instruction="Write an image prompt"), session)
-            self.assertEqual(job["status"], status)
-            saved = library.load(self.root, key)
-            if status == "done":
-                self.assertEqual(saved["reply"], "A red ball on a table.")
-                self.assertEqual(job["suggested_actions"], [])
-                self.assertEqual(server.jobs[key]["action_check_error"], "worker_exit")
-            else:
-                self.assertIsNone(saved)
-                self.assertEqual(job["error_code"], "worker_exit")
+            with self.subTest(output=output), patch.object(server.engine46, "generate", side_effect=render):
+                key, result = self.run_turn(dict(instruction="Make a cat", seed=123, width=320, height=320), session)
+                if output == "ok":
+                    self.assertEqual(result["status"], "done")
+                    self.assertTrue(library.load(self.root, key)["image"])
+                else:
+                    self.assertEqual(result["status"], "error")
+                    self.assertIsNone(result["image_url"])
+                    self.assertIsNone(library.load(self.root, key))
+                    self.assertEqual(result["seed"], 123)
 
     def test_retry_is_identical_across_status_endpoints(self):
         session = Mock()
@@ -341,7 +462,9 @@ class LibraryTests(LocalService):
 
 @unittest.skipUnless(os.environ.get("CHATDIFFUSION_RENDER") == "1", "requires local image models")
 class LiveConversationTests(LocalService):
-    def test_idea_to_approved_edit(self):
+    def test_one_real_conversation_runs_from_idea_to_edit(self):
+        """Every step works with the real models. Whether each message is read as intended is
+        measured separately, on messages the prompts were not written against."""
         session = server.InferenceSession()
         self.addCleanup(session.close)
 
@@ -349,24 +472,18 @@ class LiveConversationTests(LocalService):
             body = dict(instruction=text, meta={"parent": parent}, seed=42, width=512, height=512, **options)
             key, job = self.run_turn(body, session)
             self.assertEqual(job["status"], "done", job.get("error"))
-            if job["action"] == "chat":
-                self.assertEqual([button["type"] for button in job["suggested_actions"]],
-                                 [job["offer"]] if job["offer"] else [])
             return library.load(self.root, key)
 
-        ideas = turn("Give me three ideas for a travel poster. Keep each idea to one short line.")
-        proposal = turn("Write a one sentence image prompt for the second one.", ideas["id"])
-        self.assertEqual(proposal["offer"], "generate")
-        original = turn("Generate it.", proposal["id"])
-        self.assertEqual(original["meta"]["render_prompt"], proposal["reply"])
-        review = turn("What would you improve about this image? Give one short suggestion.", original["id"])
+        prompt = turn("Write a one sentence image prompt for a travel poster of a lighthouse.", mode="chat")
+        self.assertEqual(prompt["action"], "chat")
+        original = turn("A travel poster of a lighthouse at dawn.", prompt["id"], mode="generate")
+        self.assertEqual(original["action"], "generate")
+        review = turn("What would you improve about this image? Give one short suggestion.", original["id"], mode="chat")
         self.assertEqual(review["canvas"], original["id"])
-        self.assertEqual(review["offer"], "edit")
-        explanation = turn("Why would that help? Explain in a sentence.", review["id"])
-        self.assertEqual(explanation["meta"].get("proposal"), review["reply"], explanation["reply"])
-        edit = turn("Apply those changes.", explanation["id"], mode="edit", accept_offer=True)
+        edit = turn("Make the sky a little warmer.", review["id"], mode="edit")
         self.assertEqual(edit["init_image"], original["id"] + ".png")
-        self.assertIn(review["reply"], edit["meta"]["render_prompt"])
+        with Image.open(self.root / edit["init_image"]) as before, Image.open(self.root / (edit["id"] + ".png")) as after:
+            self.assertEqual(edit.get("unchanged", False), before.tobytes() == after.tobytes())
         for item in (original, edit):
             with Image.open(self.root / (item["id"] + ".png")) as image:
                 self.assertEqual(image.size, (512, 512))

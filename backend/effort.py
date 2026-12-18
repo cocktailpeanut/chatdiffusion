@@ -3,8 +3,8 @@ LEVELS = ("fast", "auto", "thinking")
 DEFAULT = "auto"
 
 
-def steps(level, *, lora=None, selection=None, expansion=None, style=None):
+def steps(level, *, lora=None, selection=None, expansion=None):
     # Preserve the standard schedule for user adapters and spatially constrained edits.
-    if level == "fast" and not (lora or selection is not None or expansion or style is not None):
+    if level == "fast" and not (lora or selection is not None or expansion):
         return 6
     return 12
