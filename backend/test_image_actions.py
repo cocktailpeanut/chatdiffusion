@@ -15,6 +15,19 @@ import server
 
 
 class ImageActionsTests(unittest.TestCase):
+    def test_contract_no_semantic_switches_on_edit_worker_requests(self):
+        for prompt, refs in [("make it studio ghibli style", []), ("Paint it as a woodcut.", []),
+                             ("Replace the subject but keep the hat.", ["b.png"]), ("Adjust the sky.", [])]:
+            session = Mock()
+            engine46.generate(prompt=prompt, width=672, height=384, seed=42, output_path="out.png",
+                              init_image="a.png", reference_images=refs, session=session,
+                              on_progress=Mock(), on_phase=Mock())
+            request = session.request.call_args.args[0]
+            self.assertEqual(request["prompt"], prompt)
+            self.assertEqual(request["reference"], "a.png")
+            self.assertEqual(request["extra_references"], refs)
+            self.assertTrue(set(request).isdisjoint({"redraw", "subject_replacement", "style_reference"}))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -51,7 +64,7 @@ class ImageActionsTests(unittest.TestCase):
             return handler.send_json.call_args.args
 
     def test_edit_preserves_dimensions_by_default(self):
-        for values in ({}, {"edit_size": "auto"}, {"edit_size": "original"}):
+        for values in ({}, {"edit_size": "original"}):
             code, result = self.post("/edit", init_image=self.file.name, instruction="Change the sky", **values)
             self.assertEqual(code, 200)
             item = result["item"]
@@ -190,7 +203,7 @@ class ImageActionsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "256"):
             self.request("/expand", selection=dict(valid, height=255), margins=margins)
 
-    def test_variations_share_caption_but_never_seed(self):
+    def test_batch_variations_share_caption_but_never_seed(self):
         with patch.object(actions.secrets, "randbits", side_effect=[14, 19, 19, 23, 31, 17]):
             jobs = self.request("/variations", count=4, seed=14, width=99, instruction="ignore")
         self.assertEqual({job["seed"] for job in jobs}, {19, 23, 31, 17})
@@ -202,6 +215,76 @@ class ImageActionsTests(unittest.TestCase):
             self.assertEqual(job["width"], 403)
             self.assertEqual(job["creative_freedom"], "low")
             self.assertNotIn("prepare_instruction", [s["id"] for s in job["stages"]])
+
+    def test_single_variation_uses_the_exact_seed_and_saved_caption(self):
+        for seed in (0, self.item["seed"], 234623407362418, 2**53 - 1):
+            with self.subTest(seed=seed), patch.object(actions, "fresh_seed", side_effect=AssertionError):
+                job, = self.request("/variations", seed=seed, instruction="ignore")
+                self.assertEqual(job["seed"], seed)
+                self.assertEqual(json.loads(job["instruction"]), self.item["caption"])
+                self.assertEqual(job["meta"]["variation_of"], self.id)
+                status, response = self.post("/variations", image_id=self.id, count=1, seed=seed)
+                self.assertEqual(status, 200)
+                self.assertEqual(response["item"]["seed"], seed)
+                self.assertNotIn("items", response)
+
+    def test_invalid_seed_never_substitutes_a_random_variation(self):
+        for value in (None, True, -1, 1.5, "23", 2**53):
+            with self.subTest(seed=value):
+                status, result = self.post("/variations", image_id=self.id, count=1, seed=value)
+                self.assertEqual(status, 400)
+                self.assertIn("seed", result["error"])
+
+    def test_branch_with_edit_or_expansion_inherits_through_selected_image(self):
+        origin = "a" * 12
+        later = "c" * 12
+        server.library.save(self.root, dict(id=origin, action="chat", reply="An idea", meta=dict(parent=None)))
+        self.save(meta=dict(parent=origin, message="A cup"))
+        server.library.save(self.root, dict(id=later, action="chat", reply="Later", meta=dict(parent=self.id)))
+        ref = "d" * 12 + ".png"
+        self.image.save(self.root / ref)
+        original = self.file.with_suffix(".json").read_bytes()
+        rect = dict(x=16, y=9, width=384, height=494)
+        for route, params in [
+            ("/edit", dict(init_image=self.file.name, reference_images=[ref], instruction="Use image 2",
+                           meta=dict(parent=later), seed=77)),
+            ("/expand", dict(image_id=self.id, parent=later, message="Extend the table",
+                             margins=dict(left=20, top=13, right=41, bottom=0))),
+        ]:
+            with self.subTest(route=route):
+                code, result = self.post(route, branch_origin=origin, selection=rect, **params)
+                self.assertEqual(code, 200, result)
+                branch, job = result["items"]
+                self.assertEqual(job, result["item"])
+                self.assertEqual(job["meta"]["parent"], branch["id"])
+                self.assertEqual(job["selection_bounds"], (16, 9, 400, 503))
+                self.assertEqual(job["init_image"], self.file.name)
+                self.assertEqual(branch["meta"], dict(parent=self.id, source=self.id, side="assistant", origin=origin))
+                self.assertEqual(branch["canvas"], self.id)
+                self.assertEqual([item["id"] for item in server.conversation.ancestors(self.root, branch["id"])],
+                                 [branch["id"], self.id, origin])
+                if route == "/edit":
+                    self.assertEqual(job["meta"]["attachments"], [ref])
+                    self.assertEqual(job["meta"]["first_number"], 2)
+                    self.assertEqual(job["seed"], 77)
+                else:
+                    self.assertEqual(job["meta"]["message"], "Extend the table")
+                    self.assertEqual((job["width"], job["height"]), (445, 507))
+        self.assertEqual(self.file.with_suffix(".json").read_bytes(), original)
+        self.assertEqual(len(list(self.root.glob("*.png"))), 2)
+
+    def test_invalid_image_actions_do_not_create_branches(self):
+        upload = "c" * 12 + ".png"
+        self.image.save(self.root / upload)
+        for route, params in [
+            ("/edit", dict(instruction="Edit", init_image=self.file.name, selection={"mask": "bad"})),
+            ("/edit", dict(instruction="Edit", init_image=upload)),
+            ("/expand", dict(image_id=self.id, margins=dict(left=0, top=0, right=0, bottom=0))),
+            ("/variations", dict(image_id=self.id, count=2)),
+        ]:
+            with self.subTest(route=route):
+                self.assertEqual(self.post(route, branch_origin=self.id, **params)[0], 400)
+        self.assertEqual(list(self.root.glob("*.json")), [self.file.with_suffix(".json")])
 
     def test_inherited_image_actions_stay_in_new_chat(self):
         code, result = self.post("/branch", source=self.id)
@@ -220,8 +303,35 @@ class ImageActionsTests(unittest.TestCase):
             self.assertNotIn("variant_root", job["meta"])
         with patch.object(actions, "upscale_ready", return_value=True):
             copy, = self.request("/upscale", factor=2, parent=branch)
-        self.assertEqual(copy["meta"]["parent"], self.id)
+        self.assertEqual(copy["meta"]["parent"], branch)
+        self.assertEqual(copy["init_image"], self.file.name)
         self.assertIsNone(self.request("/variations")[0]["meta"]["parent"])
+
+    def test_upscale_from_older_image_appends_to_current_turn(self):
+        reply = "c" * 12
+        server.library.save(self.root, dict(id=reply, action="chat", meta={"parent": self.id}, reply="Looks good"))
+        with patch.object(actions, "upscale_ready", return_value=True):
+            code, result = self.post("/upscale", image_id=self.id, factor=2, parent=reply)
+            self.assertEqual(code, 200)
+            self.assertEqual(result["item"]["meta"]["parent"], reply)
+            self.assertEqual(result["item"]["init_image"], self.file.name)
+            for unknown in ("d" * 12, 12, [], "bad"):
+                self.assertEqual(self.post("/upscale", image_id=self.id, factor=2, parent=unknown)[0], 400)
+
+    def test_failed_previous_job_does_not_orphan_a_queued_upscale(self):
+        earlier = "e" * 12
+        prior = {"status": "running", "meta": {"parent": self.id}}
+        session = Mock()
+        session.request.return_value = {"model": "swinir"}
+        with patch.multiple(server, OUTPUT_DIR=str(self.root), jobs={earlier: prior}, job_revision=0), \
+                patch.object(actions, "upscale_ready", return_value=True):
+            server.validate_parent(earlier)
+            job, = self.request("/upscale", factor=2, parent=earlier)
+            job.update(id="f" * 12, status="running")
+            prior["status"] = "error"
+            result = server.render_job(job, session, Mock(), Mock())
+        self.assertEqual(job["meta"]["parent"], self.id)
+        self.assertEqual(result["init_image"], self.file.name)
 
     def test_queue_contains_every_sibling_once(self):
         status, result = self.post("/variations", image_id=self.id, count=4)
@@ -249,6 +359,56 @@ class ImageActionsTests(unittest.TestCase):
         with patch.object(engine46, "available_loras", return_value={}):
             with self.assertRaisesRegex(ValueError, "LoRA"):
                 self.request("/variations")
+
+    def test_edit_and_references_keep_their_normal_resolution(self):
+        with patch.object(engine46, "canvas", return_value=(896, 896)):
+            for extras in ([], ["b"], ["b", "c"]):
+                plan = engine46.reference_plan("a", extras, (672, 384))
+                self.assertEqual(plan, [("a", (672, 384))] + [(name, (896, 896)) for name in extras])
+
+    def test_seeded_variation_replays_the_caption_without_legacy_overrides(self):
+        ref = "a"*12 + ".png"
+        self.image.save(self.root / ref)
+        caption = {"high_level_instruction": "An ink drawing."}
+        for method in ("edit", "redraw"):
+            self.save(action="edit", edit_method=method, init_image=ref, instruction_caption=caption, caption=None)
+            session = Mock()
+            session.request.return_value = dict(instruction_caption=caption)
+            with patch.multiple(server, OUTPUT_DIR=self.root, jobs={}, job_queue=queue.Queue(), job_revision=0):
+                server.enqueue(self.request("/variations", count=1, seed=42))
+                job = server.jobs[server.job_queue.get_nowait()]
+                result = server.render_job(job, session, Mock(), Mock())
+            request = session.request.call_args.args[0]
+            self.assertNotIn("redraw", request)
+            self.assertEqual(result["edit_method"], "edit")
+            self.assertEqual(request["seed"], 42)
+            self.assertEqual(json.loads(request["prompt"])["instruction_caption"], caption)
+
+    def test_variations_keep_the_saved_caption_and_references_without_legacy_overrides(self):
+        ref = "a"*12 + ".png"
+        self.image.save(self.root / ref)
+        other = "b"*12 + ".png"
+        self.image.save(self.root / other)
+        caption = {"high_level_instruction": "Replace the subject with the one from image 2."}
+        self.save(action="edit", edit_method="edit", init_image=ref, reference_images=[other],
+                  instruction_caption=caption, caption=None, subject_replacement=True)
+        for job in self.request("/variations", count=2):
+            self.assertNotIn("subject_replacement", job)
+            self.assertEqual(json.loads(job["instruction"]), {"instruction_caption": caption})
+            self.assertEqual(job["reference_images"], [other])
+
+    def test_preserve_every_constraint_in_a_prepared_edit(self):
+        keep = [{"desc": "Same blue background."}, {"desc": "Keep the original face."},
+                {"desc": "Keep the other person unchanged."}]
+        change = "Replace the face of the person on the left."
+        caption = {"high_level_instruction": change, "content_that_stay_the_same": keep}
+        prompt = json.dumps({"instruction_caption": caption})
+        session = Mock()
+        engine46.generate(prompt=prompt, width=672, height=384, seed=42, output_path="out.png",
+                          init_image="a.png", reference_images=["b.png"], session=session,
+                          on_progress=Mock(), on_phase=Mock())
+        session.request.assert_called_once()
+        self.assertEqual(json.loads(session.request.call_args.args[0]["prompt"])["instruction_caption"], caption)
 
     def test_unsupported_variations_are_rejected(self):
         for count in (1, 3, 8, True, 2.0, "4"):

@@ -6,6 +6,7 @@ import os
 import platform
 import sys
 import traceback
+
 import creative_freedom
 from job_errors import InferenceError, failure_code
 from render_process import CORE, PROJECT, PYTHON, InferenceSession
@@ -17,7 +18,7 @@ USER_LORAS = PROJECT / "app" / "models" / "loras"
 MAGIC_PROMPT = WEIGHTS["magic_prompt"]["name"]
 VAE = WEIGHTS["vae"]["name"]
 PRESET = "V4_6_TURBO_12"
-EDIT_SIZES = ("auto", "source", "small", "standard", "original")
+EDIT_SIZES = ("source", "small", "standard", "original")
 MAX_REFERENCES = 50  # The installed Magic Prompt node has 50 ordered image inputs.
 LOW_MEMORY_BUDGET = 5 * 1024 ** 3
 SMALL_AREA = 512 ** 2
@@ -38,11 +39,10 @@ def has_caption(prompt, editing):
     return isinstance(caption, dict) and isinstance(caption.get(key), kind)
 
 
-def render_stages(prompt, editing, freedom=creative_freedom.DEFAULT):
+def render_stages(prompt, editing):
     stages = [("loading_model", "Starting renderer"), ("load_encoder", "Loading prompt encoder")]
     if not has_caption(prompt, editing):
-        if editing or freedom != "low":
-            stages.append(("load_adapter", "Loading Magic Prompt adapter"))
+        stages.append(("load_adapter", "Loading Magic Prompt adapter"))
         stages.append(("prepare_instruction", "Preparing image instructions" if editing else "Writing image description"))
     stages.extend([("encode_instruction", "Encoding prompt"), ("load_vae", "Loading image autoencoder")])
     if editing:
@@ -120,14 +120,6 @@ def canvas_size(w, h, size):
     return tuple(max(256, round(edge * scale / 32) * 32) for edge in (w, h))
 
 
-def content_size(size):
-    # In a full redraw, retain placement and proportions without copying the
-    # photographic textures of the content references over the style example.
-    w, h = size
-    scale = min(1, 224 / math.sqrt(w * h))
-    return tuple(max(96, round(edge * scale / 32) * 32) for edge in size)
-
-
 def render_grid(w, h):
     return w // 32 * 32, h // 32 * 32
 
@@ -147,29 +139,26 @@ def upscale_reference_size(grid, factor):
     return canvas_size(w / factor, h / factor, "source")
 
 
-def reference_plan(primary, extras, grid, *, compose=False, style=None, expansion=False, upscale_factor=None):
+def reference_plan(primary, extras, grid, *, compose=False, expansion=False, upscale_factor=None):
     """The renderer and retry planner must count exactly the same inputs."""
     if upscale_factor:
         size = upscale_reference_size(grid, upscale_factor)
     elif expansion:
         size = canvas_size(*primary.size, "source")
     else:
-        size = canvas(primary) if compose or style is not None else grid
+        size = canvas(primary) if compose else grid
     references = [(primary, size)]
     references.extend((path, canvas(path)) for path in extras)
-    if style is not None:
-        references = [(path, size if i == style else content_size(size))
-                      for i, (path, size) in enumerate(references, 1)]
     return references
 
 
 def generate(*, prompt, width, height, seed, output_path, on_progress, on_phase, init_image=None,
-             reference_images=(), lora=None, history=None, selection=None, session=None, compose=False,
-             freedom=creative_freedom.DEFAULT, style_reference=None, expansion=None, steps=12,
+             reference_images=(), lora=None, selection=None, session=None, compose=False,
+             freedom=creative_freedom.DEFAULT, expansion=None, steps=12,
              effort="auto", backend="comfy", upscale_factor=None):
-    request = dict(prompt=prompt, reference=init_image, extra_references=reference_images, history=history, output=output_path, lora=lora,
+    request = dict(prompt=prompt, reference=init_image, extra_references=reference_images, output=output_path, lora=lora,
                    width=width, height=height, seed=seed, selection=selection, compose=compose,
-                   creative_freedom=freedom, style_reference=style_reference, expansion=expansion,
+                   creative_freedom=freedom, expansion=expansion,
                    steps=steps, effort=effort, backend=backend, upscale_factor=upscale_factor,
                    keep_alive=session is not None)
     return (session or InferenceSession()).request(request, on_progress=on_progress, on_phase=on_phase)
@@ -217,15 +206,6 @@ def load_encoder():
                        "offload_device": torch.device("cpu")})
 
 
-def planned_caption(state, prompt, width, height, write):
-    """One-entry, process-local cache for deterministic Low descriptions only."""
-    key = prompt, width, height
-    if state.get("brief_key") != key:
-        state["brief"] = write()
-        state["brief_key"] = key
-    return state["brief"]
-
-
 def render(request, budget, state, phase, progress):
     import gc
     import numpy as np
@@ -236,7 +216,7 @@ def render(request, budget, state, phase, progress):
     import comfy.utils
     from comfy.text_encoders.token_stream import stream_generated_tokens
     from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
-    from comfy_extras.nodes_edit_model import ReferenceMultiLatent
+    from comfy_extras.nodes_edit_model import ReferenceLatent, ReferenceMultiLatent
     from comfy_extras.nodes_flux import EmptyFlux2LatentImage
     from comfy_extras.nodes_ideogram4 import Ideogram46MagicPrompt, Ideogram46Snapback, Ideogram4Scheduler
 
@@ -258,16 +238,15 @@ def render(request, budget, state, phase, progress):
     base_size = (width, height)
     expansion = request.get("expansion")
     selected = request.get("selection") is not None and not expansion
-    style = request.get("style_reference")
     upscale_factor = request.get("upscale_factor")
-    compose = request.get("compose") or style is not None or bool(upscale_factor)
+    compose = request.get("compose") or bool(upscale_factor)
     if request.get("reference"):
         primary = request["reference"]
         if expansion:
             import image_actions
             scene = primary = image_actions.expansion_source(primary, request.get("selection"))
         elif selected:
-            from selection import read_selection, context_box, composite
+            from selection import read_selection, context_box, sampling_mask, composite
             with Image.open(primary) as image:
                 bounds, mask = read_selection(request["selection"], image.size)
                 scene = image.convert("RGB")
@@ -278,7 +257,7 @@ def render(request, budget, state, phase, progress):
             width, height = canvas_size(*primary.size, "standard")
         width, height = render_grid(width, height)
         references = reference_plan(primary, request.get("extra_references", ()), (width, height),
-                                    compose=compose, style=style, expansion=expansion, upscale_factor=upscale_factor)
+                                    compose=compose, expansion=expansion, upscale_factor=upscale_factor)
         check_edit_tokens([size for _, size in references], budget, (width, height))
         # Never introduce padding into an upscale. The output is resized back
         # to the exact requested dimensions after sampling on the grid.
@@ -298,15 +277,10 @@ def render(request, budget, state, phase, progress):
         prompt = request["prompt"]
         structured = has_caption(prompt, bool(images))
         if not structured:
-            context = []
-            if request.get("history") and not selected:
-                context.append("Earlier requests already applied to image 1: " + json.dumps(request["history"], ensure_ascii=False))
-            if compose:
-                context.append("Create a new composition using the numbered references. Replace the original framing and background as needed.")
-            elif len(images) > 1:
-                context.append("Image 1 is the canvas. Additional references follow in their numbered order.")
-            if context:
-                prompt = "\n".join([*context, "Current request: " + prompt])
+            if len(images) > 1 and not compose:
+                # The writer is told which picture is being changed. Measured: without this it rebuilt
+                # an edit from the second picture and lost what the first one had.
+                prompt = "Image 1 is the canvas. Additional references follow in their numbered order.\nCurrent request: " + prompt
             # The length of the edit specification is unknown until EOS.
             # Only the count is sent to the UI, never a percentage of the token limit.
             # Text generation writes a brief and then a caption. Report their
@@ -319,26 +293,19 @@ def render(request, budget, state, phase, progress):
                 previous = len(ids)
                 progress(offset + previous, 0)
 
-            # References always use the stock edit instructions. Only text-to-image
-            # switches between Qwen directly, the final caption pass and both passes.
-            freedom = request.get("creative_freedom", creative_freedom.DEFAULT)
-            if not images and freedom == "low":
-                from conversation import decoder
-                phase("prepare_instruction")
-                prompt = planned_caption(state, prompt, width, height,
-                    lambda: creative_freedom.direct(decoder(encoder, request["seed"]), prompt, width, height, token_progress))
-            else:
-                phase("load_adapter")
-                _, writer = nodes.LoraLoader().load_lora(None, encoder, MAGIC_PROMPT, 0, 1)
-                phase("prepare_instruction")
-                with stream_generated_tokens(token_progress):
-                    if not images and freedom == "medium":
-                        prompt = creative_freedom.single_pass(writer, prompt, width, height, request["seed"])
-                    else:
-                        prompt = Ideogram46MagicPrompt.execute(
-                            clip=writer, prompt=prompt, seed=request["seed"], width=width, height=height, images=images)[0]
-                del writer
-                release()
+            # Ideogram's writer prepares every prompt. With pictures it writes edit
+            # instructions. From text alone, Low runs its caption pass and High runs both passes.
+            phase("load_adapter")
+            _, writer = nodes.LoraLoader().load_lora(None, encoder, MAGIC_PROMPT, 0, 1)
+            phase("prepare_instruction")
+            with stream_generated_tokens(token_progress):
+                if not images and request.get("creative_freedom", creative_freedom.DEFAULT) == "low":
+                    prompt = creative_freedom.single_pass(writer, prompt, width, height, request["seed"])
+                else:
+                    prompt = Ideogram46MagicPrompt.execute(
+                        clip=writer, prompt=prompt, seed=request["seed"], width=width, height=height, images=images)[0]
+            del writer
+            release()
         phase("encode_instruction")
         cond = nodes.CLIPTextEncode().encode(encoder, prompt)[0]
         del encoder
@@ -347,13 +314,24 @@ def render(request, budget, state, phase, progress):
         vae = nodes.VAELoader().load_vae(VAE)[0]
         if images:
             phase("encode_reference")
-            refs = ReferenceMultiLatent.execute(
-                positive=cond, resolution={"resolution": "keep resolution"}, vae=vae, images=images)
-            cond, latent = refs[0], refs[2]
+            if selected:
+                # Use the encoded crop for both conditioning and the unpainted
+                # sampler context. ReferenceMultiLatent returns a blank canvas.
+                for name, image in images.items():
+                    reference = {"samples": vae.encode(image)}
+                    cond = ReferenceLatent.execute(cond, reference)[0]
+                    if name == "image1":
+                        grid = reference["samples"].shape[-2:]
+                        latent = dict(reference, noise_mask=sampling_mask(crop, bounds, mask, grid))
+            else:
+                refs = ReferenceMultiLatent.execute(
+                    positive=cond, resolution={"resolution": "keep resolution"}, vae=vae, images=images)
+                cond, latent = refs[0], refs[2]
             if expansion:
                 latent = image_actions.expansion_latent(scene, expansion, (width, height), vae)
             release()
         if not images or compose:
+            # ReferenceMultiLatent sizes its blank latent from the first reference.
             latent = EmptyFlux2LatentImage.execute(width=width, height=height, batch_size=1)[0]
         phase("load_diffusion")
         sigmas = Ideogram4Scheduler.execute(steps=steps, width=width, height=height,
@@ -385,7 +363,7 @@ def render(request, budget, state, phase, progress):
         decoded = nodes.VAEDecode().decode(vae, sampled)[0]
         if images:
             phase("finish_image")
-        if images and not selected and not compose and not expansion:
+        if images and not (selected or compose or expansion):
             original = images["image1"] if base_size == (width, height) else load_reference(request["reference"], base_size)
             decoded = Ideogram46Snapback.execute(decoded, original, change_threshold=15,
                                                  blur=8, feather=60, shade_match=True)[0]

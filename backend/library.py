@@ -18,7 +18,7 @@ HISTORY_WINDOW = 4096
 MAX_CACHED_RECORD_BYTES = 8 * 1024
 
 
-def uploads(entry):
+def uploads(entry, is_result=None):
     """Keep the original slots, including legacy turns without attachment metadata."""
     meta = entry.get("meta") or {}
     if isinstance(meta.get("attachments"), list):
@@ -28,6 +28,10 @@ def uploads(entry):
     base = entry.get("init_image")
     if base and base != str(meta.get("parent")) + ".png":
         files.insert(0, base)
+    # Legacy editors did not distinguish stored results from new uploads.
+    if is_result:
+        return [name for name in files if isinstance(name, str) and PHOTO.fullmatch(name)
+                and not is_result(name[:-4])]
     return files
 
 
@@ -132,8 +136,8 @@ def canvas(entry, lookup, image_exists):
     while entry and entry["id"] not in seen:
         key = entry["id"]
         seen.add(key)
-        if entry.get("image") and image_exists(key):
-            return key
+        if entry.get("image"):
+            return key if image_exists(key) else None
         current = entry.get("canvas")
         if "canvas" in entry and (current is None or image_exists(current)):
             return current
@@ -180,9 +184,21 @@ def history(directory):
     ordered = sorted(entries.values(), key=lambda e: e.get("created", 0), reverse=True)
     visual_index(Path(directory)).rebuild(reversed(ordered))
     for entry in ordered:
-        if (entry["id"] in images or entry.get("action") == "branch" or
+        if not (entry.get("image") or entry.get("action") == "branch" or
                 (entry.get("action") == "chat" and entry.get("reply"))):
-            yield dict(entry, canvas=canvas(entry, entries.get, images.__contains__))
+            continue
+        meta = dict(entry.get("meta") or {})
+        if not isinstance(meta.get("attachments"), list):
+            meta["attachments"] = uploads(entry, entries.__contains__)
+            if entry.get("init_image") and entry["init_image"] not in meta["attachments"]:
+                meta["first_number"] = 2
+        result = dict(entry, meta=meta, canvas=canvas(entry, entries.get, images.__contains__))
+        if entry.get("image") and entry["id"] not in images:
+            result.update(image=None, image_missing=True, status="done")
+        missing = [name for name in meta["attachments"] if isinstance(name, str) and name[:-4] not in images]
+        if missing:
+            result["missing_attachments"] = missing
+        yield result
 
 
 def store_upload(directory, image, key, draft):

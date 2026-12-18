@@ -19,7 +19,6 @@ const failure = {
   retry:{width:512, height:512, changes:{width:512, height:512}}
 };
 const submissions = [], uploads = [];
-const proposal = {type:"edit", instruction:"Soften the shadows."};
 const streams = new Map();
 const renderer = createServer(async (req, res) => {
   const json = (status, data) => {
@@ -51,7 +50,14 @@ const renderer = createServer(async (req, res) => {
     return json(200,{engine,status:"done",action:"upscale",image_url:"/image/"+id+".png",
       factor:2,upscale_mode:engine==="swinir"?"natural":"creative"});
   }
-  if (req.url === "/chat") {
+  if (req.url === "/variations") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    submissions.push(payload);
+    return json(200, {job_id:id, item:{id, seed:payload.seed, status:"queued"}});
+  }
+  if (req.url === "/chat" || req.url === "/edit") {
     let body = "";
     for await (const chunk of req) body += chunk;
     const request = JSON.parse(body);
@@ -63,7 +69,7 @@ const renderer = createServer(async (req, res) => {
     return json(202, {job_id:jobId, item:{id:jobId, seed:42, stages:[], status:"queued", canvas_pending:true}});
   }
   if (req.url === "/job/" + parent) return json(200, {
-    status:"done", action:"chat", reply:"It reduces contrast.", offer:"edit", suggested_actions:[proposal]
+    status:"done", action:"chat", reply:"It reduces contrast."
   });
   if (req.url === "/job/" + id) return json(200, {status:"error", ...failure});
   if (req.url === "/jobs?after=6") {
@@ -168,38 +174,57 @@ test("oversized requests get a readable 413 without reaching the renderer", asyn
   assert.equal(submissions.length, count);
 });
 
-test("explicit proposal acceptance passes through, ordinary text stays in Auto", async () => {
-  const result = await submit({message:"Apply those changes.", mode:"edit", parent, accept_offer:true});
-  assert.equal(result.status, 202);
-  assert.equal((await result.json()).item.canvas_pending, true);
-  assert.equal(submissions.at(-1).accept_offer, true);
-  assert.equal(submissions.at(-1).mode, "edit");
-  assert.equal(submissions.at(-1).meta.parent, parent);
-  const pick = await submit({message:"Image 1", mode:"auto", parent, choice_id:id});
-  assert.equal(pick.status, 202);
-  await pick.json();
-  assert.equal(submissions.at(-1).choice_id, id);
-  const ordinary = await submit({message:"Apply those changes.", parent});
-  assert.equal(ordinary.status, 202);
-  await ordinary.json();
-  assert.equal(submissions.at(-1).mode, "auto");
-  assert.ok(!submissions.at(-1).accept_offer);
-  const count = submissions.length;
-  assert.equal((await submit({message:"bad", accept_offer:"yes"})).status, 400);
-  assert.equal((await submit({message:"bad", choice_id:"wrong"})).status, 400);
-  assert.equal((await submit({message:"bad", choice_id:id, accept_offer:true})).status, 400);
-  assert.equal((await submit({message:"bad", accept_offer:true}, true, "generate")).status, 400);
-  assert.equal(submissions.length, count);
+test("a fixed seed reaches both chat and single variations intact", async () => {
+  for (const seed of [0, 234623407362418]) {
+    const chat = await submit({message:"Draw a poster", seed});
+    assert.equal(chat.status, 202);
+    assert.equal(submissions.at(-1).seed, seed);
+    const variation = await submit({image_id:id, count:1, seed}, true, "variations");
+    assert.equal(variation.status, 202);
+    assert.equal((await variation.json()).item.seed, seed);
+    assert.deepEqual(submissions.at(-1), {image_id:id, count:1, seed});
+  }
 });
 
-test("a streamed follow-up separates the explanation from the saved proposal", async () => {
+test("resolved retry IDs reach the backend for chat and explicit edits", async () => {
+  for (const route of ["chat", "edit"]) {
+    const response = await submit({message:"Darker", image_id:id, parent, retry_of:id}, true, route);
+    assert.equal(response.status, 202);
+    assert.equal(submissions.at(-1).retry_of, id);
+  }
+});
+
+test("layout data accompanies the user's message through Auto, including discussion", async () => {
+  const layout = {background:"gray",elements:[{type:"obj",bbox:[20,10,900,800],desc:"a vase"}]};
+  for (const message of ["Only discuss composition.", "Make a picture."]) {
+    const result = await submit({message, layout, mode:"auto"});
+    assert.equal(result.status, 202);
+    const sent = submissions.at(-1);
+    assert.equal(sent.instruction, message);
+    assert.equal(sent.mode, "auto");
+    assert.deepEqual(sent.composition, layout);
+  }
+});
+
+test("the image editor can pin a picture without forcing a render", async () => {
+  const message = "Look at the result and explain what went wrong.";
+  const response = await submit({message, image_id:id, parent, mode:"auto", seed:321});
+  assert.ok(response.ok, await response.text());
+  const request = submissions.at(-1);
+  assert.equal(request.init_image, id + ".png");
+  assert.equal(request.instruction, message);
+  assert.equal(request.mode, "auto");
+  assert.equal(request.meta.parent, parent);
+  assert.equal(request.seed, 321);
+});
+
+test("a streamed follow-up ends with the saved reply", async () => {
   const result = await submit({message:"Why?"}, false);
   const events = (await result.text()).trim().split("\n").map(line => JSON.parse(line));
   assert.equal(events.find(event => event.type === "text").text, "It reduces contrast.");
   const done = events.at(-1);
   assert.equal(done.type, "done");
   assert.equal(done.reply, "It reduces contrast.");
-  assert.deepEqual(done.suggested_actions, [proposal]);
 });
 
 test("async errors, queue snapshots and streamed failures preserve structured details", async () => {

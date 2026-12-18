@@ -48,6 +48,8 @@ def respond(encoder, req, phase, stream, *, writer=None):
 def render(req, budget, state, phase, progress):
     phase("render")
     progress(1, 2)
+    if req.get("crash"):
+        os._exit(23)
     return {"turns": len(state["encoder"])}
 
 conversation.respond = respond
@@ -112,6 +114,15 @@ class WorkerTests(unittest.TestCase):
             self.assertIn(detail, str(caught.exception))
             self.assertIsNone(self.session.proc)
             self.assertEqual(self.talk(), {"turns": 1})
+
+    def test_exit_mid_render_clears_worker_and_next_job_can_run(self):
+        progress = Mock()
+        with self.assertRaises(InferenceError) as caught:
+            self.session.request({"crash": True}, on_phase=Mock(), on_progress=progress)
+        progress.assert_called_once_with(1, 2)
+        self.assertEqual(caught.exception.code, "worker_exit")
+        self.assertIsNone(self.session.proc)
+        self.assertEqual(self.talk(), {"turns": 1})
 
     def test_timeout_setting_rejects_disabled_and_invalid_values(self):
         for value in ["-1", "0", "oops", "inf", "nan"]:

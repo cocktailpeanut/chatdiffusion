@@ -20,11 +20,11 @@ The selector beside the composer starts on **Auto**. It applies to new requests 
 
 | Effort | Text replies | Image generation and edits |
 | --- | --- | --- |
-| Fast | Asks the installed Qwen3-VL Instruct model for concise replies | 6 Euler steps for previews. LoRAs, selections, expansions and style transfers keep 12 steps. |
+| Fast | Asks the installed Qwen3-VL Instruct model for concise replies | 6 Euler steps for previews. LoRAs, selections and expansions keep 12 steps. |
 | Auto | Uses the installed Instruct model | 12 Euler steps |
 | Thinking | Uses the optional Qwen3-VL 8B Thinking model for discussion, critique and planning | The same 12 steps as Auto |
 
-All three use Instruct for intent, reference selection and suggested actions. Try asking for an edit proposal before approving it. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Natural upscaling runs independently of effort. Creative uses the selected renderer and step count with a fixed instruction.
+All three use Instruct to decide what to do with a message and which pictures it involves. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Natural upscaling runs independently of effort. Creative uses the selected renderer and step count with a fixed instruction.
 
 Choosing **Thinking** checks local files first. **Download** fetches about 5.76 GB from [mlx-community/Qwen3-VL-8B-Thinking-4bit](https://huggingface.co/mlx-community/Qwen3-VL-8B-Thinking-4bit/tree/e68aa09bc7df2d41ba8f96e4f12118097b61d19a). Closing the dialog before confirming leaves the previous effort selected. You can close it during a download and keep working. Open **Image settings → Manage Thinking** to check progress, pause, resume or remove the files. After closing the dialog, select Thinking again when the download finishes. Removal waits until no requests or downloads are using the files.
 
@@ -48,11 +48,15 @@ Choose **New chat** and type in the message box. ChatDiffusion automatically dec
 
 Replies appear as Qwen writes them. **Copy** copies the reply. The local model has no live web search.
 
-**Generate image** and **Apply changes** use the saved proposal and its references. For a possible proposal, Qwen reads the finished reply and returns one digit to check for a usable prompt or a concrete set of compatible edits. An open question, competing alternatives or advice to leave the picture alone should get no button. This check can make mistakes. You can always describe what to do next in the chat.
+After a numbered brainstorm, ask for a prompt or a picture using the idea you want. The model works out which idea you mean from the conversation. A request for a written prompt stays in the chat. You can branch from the brainstorm to try another idea.
 
-After a follow-up like “Why would that help?”, expand **View proposed edit** or **View image prompt** to see exactly what the button will use. If ChatDiffusion asks which picture you mean, click a thumbnail to apply the pending request to that image. You can also type its number.
+Agreeing with a reply is typed, for example "do it". It goes through the same reading as any other message. Under each result a line says what ChatDiffusion did with your message; **Not this** stops it and sends the same message again as words, a new picture, or a change to a picture you pick.
 
-In **Auto**, the same Qwen encoder reads the latest message and up to four recent exchanges, then emits one digit to decide what to do. It can request a closer look at images, write a reply, prepare a prompt, accept a proposal, generate or edit. It can misread an ambiguous request. Use **Text only** when you want to be sure the conversation stays in words.
+If ChatDiffusion asks which picture to change, pick one of the pictures shown under the question. Your message is sent again as a change to that picture. You can also describe the picture in a new message.
+
+In **Auto**, local Qwen reads your message together with the conversation and decides between a reply in words, a new picture and a change to a picture. A picture request that says by itself what to make or change goes to the image model exactly as you typed it. One that points at the conversation, such as “do it” or “the second one”, is written out from the conversation first. Qwen decides which it is. In the measurements it got that wrong for about one message in twelve. ChatDiffusion checks that the pictures it names exist on this branch before rendering. Qwen can misread a request. In the measurements that was about one message in twenty, and about one in five when several pictures were involved. [SPEC.md](SPEC.md) lists the misreads that were measured. Use **Text only** when you want to be sure the conversation stays in words.
+
+A completed edit appears as a new image in the chat.
 
 For an occasional override, open the sliders button and choose **Image settings → Response type**. **Text only** requests a written reply, **New image** starts a fresh composition, and **Edit** changes an image. The choice applies to one message. Once it’s queued, the next message uses **Auto** again.
 
@@ -62,21 +66,29 @@ For an occasional override, open the sliders button and choose **Image settings 
 
 - With new attachments, use the numbers on the thumbnails. If numbering starts at 2, the current image is 1.
 - Drop files into Chat or use the plus button. If a file fails to upload, retry its thumbnail to keep the numbering, or remove it and check the numbers before sending.
-- Without new attachments, count images from the start of the current branch, including uploads and generated results. Say “second upload” or “last generated image” to count just that kind. Text replies do not count.
-- When you discuss an older picture, a follow-up like “Which edit would you choose?” keeps that picture as the subject. **Apply changes** uses the recommendation’s saved images. You can name another picture or attach a new one to redirect the request.
-- Put exact lettering in quotes. In `Add the title "Images 1 and 2" to image 2`, the app resolves only the reference outside the quotes. Check the rendered result for spelling.
-- If the destination is unclear, select a thumbnail or reply with its number. To pin the canvas yourself, click the image and use its editor.
-- Click the dimensions or **Details** below a result to inspect the render settings, source images and resolved prompt. The renderer numbers its own inputs starting at 1 with the edit canvas first. These numbers can differ from your original message.
+- In chat without new attachments, count each upload and completed image once from the start of the current branch. Referring to an existing picture or discussing it in the editor adds no slot. Say “second upload” or “last generated image” to count just that kind. A missing image keeps its place and appears as unavailable.
+- In a chat with one scene and its edits or upscales, ordinary changes apply to the current picture. You can also borrow a detail from an earlier version. For precise control, name both images, as in “Copy the colors of image 1 to image 3.”
+- When you discuss an older picture, say which picture you mean when you ask for the change, or open it with **Edit**.
+- Put exact lettering in quotes so it is copied as written. Quoted speech can be printed as text too. Check the final image for spelling.
+- To choose the picture yourself, click it and use its editor. A picture request typed there always changes that picture, and only pictures you attach to that message come along. To take something from another picture in the conversation, attach it, or ask in the chat without opening a picture. **Branch** under a picture does the same for the first message of the new chat.
+- Click the dimensions or **Details** below a result to inspect the render settings, source images and resolved prompt. The renderer numbers its own inputs starting at 1 with the edit canvas first. If you choose the second of two alternatives, it becomes the only input and is called “image 1” in the resolved prompt. A transfer keeps both the target and its source.
 
-Explicit references can reach beyond the recent text history. Visual matching by description looks at a limited set of recent pictures and can confuse similar scenes. If you get the wrong source, name its number. The renderer may still vary details such as a face or the strength of a style.
+When you edit a picture, ChatDiffusion uses the conversation to resolve the request. The renderer receives the chosen pictures and the resolved instruction. It no longer adds past image prompts to every edit.
 
-For an explicit whole-scene art style transfer with at least three selected inputs, ChatDiffusion can redraw the scene using smaller copies of the content references while keeping more detail from the style example. This can soften facial features and fine textures. The source files stay intact. Pin an image in the editor to keep the standard edit workflow.
+If an edit returns exactly the same pixels at the same size, ChatDiffusion marks it **Image unchanged**. The result and seed stay available for inspection. The API reports `unchanged: true` for that result. A pixel difference alone cannot tell you whether an edit achieved your goal.
+
+The model picks among the pictures of the branch from a numbered list of one-sentence descriptions. Qwen writes each description locally the first time a picture is needed. The list holds at most the 50 most recent pictures. ChatDiffusion saves descriptions in `backend/outputs/.visual-memory` for reuse. You can remove that cache while the app is stopped. The original pictures and conversation records stay intact.
+
+For a transfer, describe the picture to keep and the detail to take from another picture. For example, “Put the sailboat in the harbor from the sunset photo.” When you describe the pictures by their contents, ChatDiffusion checks which scene to keep separately from finding the matching photos. It checks the choices in both orders and asks for clarification if they disagree. Similar pictures can still be confused. Use explicit image numbers for precise control.
+
+Edits use the same Ideogram editing pipeline whether you change the lighting, replace a subject or request a different artistic style. The model may apply a style unevenly. To restrict a change to one area, use **Rectangle** or **Brush**.
 
 **History.** Your chats, including text-only chats, are saved in `backend/outputs`. Search the sidebar or browse by date to reopen a conversation after restarting. Each branch has its own context. The model receives a bounded recent history of up to 12 exchanges, with shorter context for the initial action decision. It can reuse the current image and recent uploads on that branch. Reattach older files if necessary. The gallery and version counts include only rendered pictures.
 
 **Branch from here** opens a separate chat at a completed message. For example, after exploring the first idea in a list, branch from the list and try the second idea. Later messages stay in the original chat.
 
-- Under a text reply, choose **Branch from here** next to **Copy**. Under an image, open **More image actions** and choose **Branch from here**.
+- Under a text reply, choose **Branch from here** next to **Copy**. Under an image, choose **Branch**.
+- In **Edit** or **Expand** on a saved image, turn on **Branch** beside the submit button to send that change in a new sidebar chat. It inherits the conversation through the selected image. The edit keeps your prompt, selection and references. Opening Expand from Edit carries over the prompt, rectangle and Branch setting. The option applies to one submission. Canceling leaves the sidebar unchanged.
 - To revise your own prompt, hover over it and click the branch icon. On touchscreens the icon appears beside the message. The new chat opens with the prompt and its attachments ready to edit. Send when ready.
 - Use **Branched from** to return to the source message, or reopen either chat in the sidebar. Branching saves a link in local history without running the model or copying image files. Keep the source files with your history.
 
@@ -94,15 +106,16 @@ Open **Image settings** with the sliders button and choose **Creative freedom**.
 
 | Level | How ChatDiffusion prepares your prompt |
 | --- | --- |
-| **Low** | Qwen describes the scene directly. This is usually the fastest option. |
-| **Medium** | Magic Prompt fills in visual details in one pass. |
-| **High** | Magic Prompt first writes a creative brief and then prepares a detailed scene description. This is the original workflow. |
+| **Low** | Ideogram's Magic Prompt writes the scene description in one pass. It stays close to your prompt. |
+| **High** | Magic Prompt first writes a creative brief and then the scene description. It can change the composition or invent details. This is the original workflow. |
 
-The levels change the description sent to the same 12-step renderer. A higher level can change the composition or invent details. Ordinary chat, reference images, edits, layouts and structured captions use their existing workflows.
+Both levels send their description to the same 12-step renderer. Ordinary chat, reference images, edits, layouts and structured captions use their existing workflows.
 
-To try another level on a text-generated image, open **More** below the result, choose **Regenerate**, select a level and confirm. ChatDiffusion reuses the saved request, resolved prompt, seed, dimensions and LoRA. Use the version arrows in the same chat to compare results or continue from either one. Earlier eligible Ideogram 4.6 images appear as **High**.
+To try another level on a text-generated image, open **More** below the result, choose **Regenerate**, select a level and confirm. ChatDiffusion reuses the saved request, resolved prompt, seed, dimensions and LoRA. Use the version arrows in the same chat to compare results or continue from either one. Earlier eligible Ideogram 4.6 images appear as **High**. Images saved as **Medium** were made the way **Low** works now. Images saved as **Low** before 16 December 2026 used a writer that has been removed. Regenerate one at **Low** to redo it with the current writer.
 
 ## Browse your images
+
+In Chat, the latest image and the version you select can show a small preview while the full PNG loads. If loading fails, **Try again** reloads the saved file without running the model.
 
 Switch between **Chat** and **Gallery** without losing your chat draft, attachments or scroll position. **By chat** shows the newest matching image from each conversation. **All images** shows every matching result. Searching for a prompt also finds edits made from that image.
 
@@ -112,28 +125,30 @@ To use a saved image in a new draft, open **Image settings → Response type →
 
 - In the search field, press Down to enter the grid. Navigate with the arrow keys or press Home or End to jump to the first or last result.
 - In the editor, Left and Right browse results. With the thumbnail strip focused, they move between versions. In a text field or on a selection, the arrows work within that control.
-- Press Esc to close the editor. In Gallery, Esc clears an active search, then returns to Chat on the next press.
+- Click or tap the empty space around the image to close the viewer, or use **×**. Esc also closes the viewer. If you switched from **Fit** to **Full size**, the first Esc returns to **Fit**.
+- In Gallery, Esc clears an active search, then returns to Chat on the next press.
 
 ## Generate and edit
 
-- **New image.** Pick a resolution in the composer. The three sizes run from smallest to largest, starting at 512 × 512 for a square or 672 × 384 for 16:9. Change the aspect ratio in **Image settings** to see the corresponding sizes. The smallest is selected by default. This browser remembers your last choice. All sizes use 12 sampling steps. [Ideogram 4.6 model](https://github.com/ideogram-oss/ideogram4.6)
+- **New image.** Pick a resolution and aspect ratio directly in the composer. The ratio menu previews each shape and its pixel dimensions. Switching from square to 16:9 at the smallest size changes 512 × 512 to 672 × 384. The size tier stays the same, and this browser remembers both choices. [Ideogram 4.6 model](https://github.com/ideogram-oss/ideogram4.6)
 - **Edit an upload.** Choose **Edit a photo** and pick a single PNG, JPEG or WebP to open the editor immediately. If you attach or drop an image in Chat, click **Edit** on its thumbnail to select an area before sending your first message. You can also type a whole-image instruction directly in Chat. [Ideogram image editing workflow](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy#workflows)
 - **Continue a conversation.** Open it from the sidebar and reply to continue the branch on screen.
-- **Edit an earlier image.** Open the image to see its saved prompt. The opened image is image 1. Attach additional references in order and refer to their numbers, for example “Put the girl from image 2 on the crosswalk and replace the car with the bus from image 3.” In a new conversation, the first attachment becomes image 1. Use the version arrows to switch between continuations. Edits to a shared image appear in the branch where you made them. While this page stays open, you can close the editor or browse other images and return to each image’s unfinished draft and selection.
-- **Edit part of an image.** Choose **Rectangle** and drag a box, or choose **Brush** and paint the area. Drag inside a rectangle to move it or use its handles to resize it. The brush slider shows the diameter in screen pixels. Each tool remembers its own selection. **Whole image** applies the next edit to the entire picture. Use **Send edit** in the editor to apply the selection.
+- **Ask about or edit an earlier image.** Open the image to see its saved prompt. The editor uses Auto with the opened image selected as image 1. A question gets a text reply in the chat. A direct change request edits that image. Attach additional references in order and refer to their numbers, for example “Put the girl from image 2 on the crosswalk and replace the car with the bus from image 3.” In a new conversation, the first attachment becomes image 1. Use the version arrows to switch between continuations. Edits to a shared image appear in the branch where you made them. While this page stays open, you can close the editor or browse other images and return to each image’s unfinished draft and selection.
+- **Restyling a photo.** Name the look in drawing terms. On one test photo, “Make it a Studio Ghibli anime illustration” redrew the person in 6 of 6 edits and left the background a photograph. “…in Studio Ghibli’s signature soft watercolor style” redrew her in 2 of 8, and most of the rest came back almost unchanged. A pencil sketch covered the whole picture in 2 of 2. “make this junji ito manga style” redrew the person in 6 of 6, in black and white in 2 of 6, and changed the background in 1 of 6. A larger **Edit resolution** gives finer lines but did not make the style reach the background. An edit keeps the look of its source, so the whole picture in a new style is not reliable. Asking for a new picture in that style gets the style, but it is a different picture.
+- **Edit part of an image.** Choose **Rectangle** and drag a box, or choose **Brush** and paint the area. Drag inside a rectangle to move it or use its handles to resize it. The brush slider shows the diameter in screen pixels. Each tool remembers its own selection. **Whole image** applies the next edit to the entire picture. Describe the change and press **Send**. The selection constrains that edit. Questions show the model the full picture.
 
   To start a rectangle from the keyboard, focus **Rectangle** and press Enter. Use the arrow keys to move the focused box and Shift + arrows to resize it. **Undo** reverses the last adjustment, stroke or **Clear**. With the selection tools or box focused, Ctrl + Z (Command + Z on Mac) also undoes the last change.
 
-  For small details, select the entire feature with a little room around it and describe what to change. Ideogram 4.6 sees a close-up with nearby pixels as image 1, followed by any references you attach. Describe any needed context outside the close-up in your prompt. The app blends the result inside the selection and keeps every pixel outside it unchanged. The output retains the source dimensions. The model can redraw details inside the selection, including a person's likeness.
+  Paint the full area you want to change, including room for details like shadows or a glow. The renderer uses the selection during generation, then blends the result through the original selection so every pixel outside it stays unchanged. Ideogram 4.6 sees a close-up as image 1, followed by any references you attach. Describe any needed context outside that view. For lettering, include the exact characters you want to see. The output retains the source dimensions. The model can redraw details inside the selection, including a person's likeness.
 
 - **Place objects or lettering.** Open **Image settings**, choose a canvas size and select **Layout**. If there’s already an image in the chat, set **Response type** to **New image** first. Draw a region or choose **Add region**. Select **Object** and describe it, or select **Text** and enter the exact lettering. You can set a color for each region and describe the background. A layout needs at least one region.
 
   Drag a region to move it, drag a handle to resize it, or choose **Redraw** to replace its bounds. Esc cancels a redraw. With the canvas focused, the arrow keys move the selected region and Shift + arrows resize it. Choose **Apply layout** and send your prompt. The app sends it as an Ideogram structured caption. If a layout is paused, choose **New image** and remove any attached references to use it again.
 - **Apply a diffusion LoRA.** Place an Ideogram 4.6 linear LoRA file in `app/models/loras/` and select it under **Image settings → Advanced**. This directory survives a runtime reset. The list refreshes automatically and also includes diffusion adapters in the runtime’s ComfyUI LoRA folder. Include the adapter’s trigger words if it calls for them. The loader supports Diffusers A/B and Comfy up/down linear weights and checks every targeted layer. [Example yarn-art adapter](https://huggingface.co/linoyts/ideogram-4.6-yarn-art-lora)
-- **Queue another turn.** Switch conversations or start a new chat while an image renders. Send adds the request to the server queue. The GPU renders one job at a time in submission order. A follow-up to a pending turn uses that turn’s finished image. Reopen the conversation from the sidebar to see progress, including after a page refresh.
+- **Queue another turn.** Switch conversations or start a new chat while an image renders. Send adds the request to the server queue. The GPU renders one job at a time in submission order. A follow-up to a pending turn uses that turn’s finished image. In the sidebar, a spinner marks the running chat and a clock marks chats waiting in the queue. Open a chat to see detailed progress, even after a page refresh.
 - **Track a render.** Each bar segment represents one stage, from starting the renderer to saving the image. Prompt writing shows the number of tokens produced so far. Sampling shows how many of the 12 steps have finished. Elapsed time starts when the job leaves the queue.
 - **View an image at full size.** Choose **More** then **Full size** below a Chat result, or choose **Full size** at the top of an open image. At 100%, drag, scroll or use the arrow keys to inspect larger images. Choose **Fit** to return to the editor with your draft and selection intact.
-- **Save an image.** Choose **Download** under the result or at the top of an open image. Pick the original PNG or a 2× or 4× copy. If the copy needs upscaling, keep the tab open until the download starts. You can also return later to download a completed copy. The app stores PNGs, uploads and conversation metadata in `backend/outputs`. **Reset** removes the model runtime and keeps this directory.
+- **Save an image.** Click the image and choose **Download** at the top of the viewer. Pick the original PNG or a 2× or 4× copy. If the copy needs upscaling, keep the tab open until the download starts. You can also return later to download a completed copy. The app stores PNGs, uploads and conversation metadata in `backend/outputs`. **Reset** removes the model runtime and keeps this directory.
 
 **Image settings** shows the controls available for the current task. Whole-image edits default to **Original size**. A 480 × 640 image stays 480 × 640. **Standard** targets about 0.8 MP, **Fit source** also avoids enlarging smaller inputs, and **Small** targets about 0.25 MP. For off-grid sizes, the model works on the nearest smaller 32-pixel grid and restores the original dimensions during finishing. Larger canvases and additional references cost more memory. The model accepts up to 4096² output pixels in total, sides from 256 to 8192 pixels, and aspect ratios through 6:1. Its references share a 20,480-token budget. [Inference limits](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/inference.md)
 
@@ -141,12 +156,22 @@ With a 5 GiB PyTorch cap on the RTX A4500, 1920 × 1080 and 2496 × 1664 edits b
 
 ## Image tools
 
-Choose **Upscale 2×** under a result to start Natural immediately. Use the adjacent arrow or the Download menu to choose **Natural** or **Creative** at 2× or 4×. You can switch between all saved copies, including older Real-ESRGAN files. These copies stay together in Chat and Gallery. Edits and variations still use the original working image, so viewing an enlarged copy keeps later edits at the same cost. Open **More** for **Expand** and, on eligible images, **Regenerate**. On narrow screens, **Variations** also moves into **More**. You can also open an image in **Gallery** to use the editor tools.
+Choose **Upscale** under a result or in the image viewer to see the available sizes. Select **2×** or **4×** under **Natural** or **Creative** to start processing. Closing the menu leaves the queue unchanged. The viewer’s **Download** menu also lets you upscale and save a copy.
+
+Each new upscale adds a message to the same chat with a thumbnail of the source. The original stays in place. The sidebar shows the active method, scale and progress. Choose **View** in the Upscale menu to jump to an existing copy, including older Real-ESRGAN files.
+
+Follow-up edits use the latest image. Editing an enlarged image can require more memory. To work at the earlier resolution, choose **Edit** on the original. Choose **Expand** under an image to extend its canvas. Open **⋯ More** for **Variations** and **Regenerate** when available. You can also open an image in **Gallery** to use the editor tools.
 
 - **Natural** uses [SwinIR-S](https://github.com/JingyunLiang/SwinIR) to enlarge overlapping tiles at the requested scale while preserving existing detail. Install and Update include both native models (34.4 MB combined). Existing Real-ESRGAN weights are left in place. The output limit is 8192² pixels in total and 16,384 pixels per side.
 - **Creative** uses the installed Ideogram 4.6 model to reconstruct details from the original image. This takes longer and can alter textures, faces, text or objects. It uses 6 steps on Fast and 12 on Auto or Thinking. Choose a size within the Ideogram limits of 256–8192 pixels per edge, 4096² total pixels and a maximum 6:1 aspect ratio.
 - **Compare** opens a slider between the original and the displayed copy. At **100%**, drag the picture or focus it and use the arrow keys to pan. Hold Shift for larger steps.
-- **Variations** queues 2 or 4 new seeds with the same saved description, references, dimensions and LoRA. Choose a thumbnail in the version picker to continue from it. This works on saved full-image renders with a reusable caption, including layouts and edits. Uploads, selection edits, expanded canvases and upscales have no replayable full-image description. **Regenerate** changes the prompt preparation level and holds the seed fixed.
+- **Variations** reuses the saved image instructions, references, dimensions and LoRA. Under **More image actions → Variations**, choose 2 or 4 random versions or **Use a seed** for a single version. Choose a thumbnail in the version picker to continue from it. This works on saved full-image renders with a reusable caption, including layouts and edits. Uploads, selection edits, expanded canvases and upscales have no replayable full-image description. **Regenerate** changes the prompt preparation level and holds the seed fixed.
+
+### Repeating a result
+
+Open **Image details → Copy seed**. To repeat the whole request, start from the same point in the conversation and enter the same message and references. In **Image settings → Advanced → Seed**, paste the number before sending. The seed clears after the request. Leave it blank for a random seed. This field also works in the image editor.
+
+When you send a prompt, the seed can affect both the written image instructions and the final render. **Variations → Use a seed** skips the writing step and uses the selected image's saved instructions. Variations of older results marked **Redrew whole image** now use the standard edit pipeline, so the same seed can produce a different result. For close reproduction, match the effort, renderer, image size, models and other settings. Results can vary between devices or model versions.
 - **Expand** lets you drag edges and corners, enter each margin in pixels, or choose a canvas preset. Describe what to add or leave the prompt empty. The model fills the new space and ChatDiffusion copies the original pixels back into place. Check the join, especially around objects cut off at an edge. The usual Ideogram canvas limits apply to the expanded image.
 - **Expand a selection.** Open an image, choose **Rectangle**, draw around what you want to keep and click **Keep selection & expand**. For example, place the rectangle just inside a screenshot’s black borders. The preview and model use only that rectangle. Margins start from its edges. The selected pixels stay identical in the new image, and the original file stays intact. Cancel to adjust the rectangle, or choose **Whole image** to expand the entire source. Sending an ordinary rectangle edit still changes the inside of the selection.
 
@@ -160,13 +185,13 @@ Set `effort` to `fast`, `auto` (default) or `thinking` on a chat or render reque
 | --- | --- | --- |
 | GET | `/api/models/thinking` | Returns `state` (missing, paused, downloading, ready or error), `received` and `total` bytes, `in_use` and any `error`. Verification is included in downloading. |
 | POST | `/api/models/thinking` | After user confirmation send a JSON object with `action` set to `download`, `pause` or `remove`. Download resumes a partial transfer. Poll GET until ready. |
-| POST | `/api/chat` | Send `message`, optional `parent` turn ID, `mode` (`auto`, `chat`, `generate` or `edit`) and uploaded `reference_image_ids`. Optional `width`, `height`, `edit_size`, `seed` and `lora` configure renders. In `edit` mode, `image_id` pins a specific source. |
+| POST | `/api/chat` | Send `message`, optional `parent` turn ID, `mode` (`auto`, `chat`, `generate` or `edit`) and uploaded `reference_image_ids`. Optional `width`, `height`, `edit_size`, `seed` and `lora` configure renders. In `auto`, `chat` or `edit`, `image_id` pins a specific source. An optional `selection` on that source applies if the turn edits it. |
 | POST | `/api/branch` | Send a completed turn ID as `source`. The default `side` of `assistant` includes the reply. Use `user` to start before that prompt and supply your revised message on the next request. Optional `origin` identifies the source chat for the return link. HTTP 201 returns a JSON `item` with `action: "branch"`. Use `item.id` as the next request’s `parent`. |
 | POST | `/api/generate` | Send `message` and optional `width`, `height`, `seed`, `layout` and `lora`. The default canvas is 1024 × 1024. |
 | POST | `/api/regenerate` | Send a saved text-to-image `image_id` and `creative_freedom`. The server restores the original settings and creates a new image ID. |
-| POST | `/api/upscale` | Send `image_id`, `factor` (2 or 4) and optional `upscale_mode` (`natural` by default or `creative`). Creative accepts `effort` and `renderer`. Results include `action` set to `upscale`, `factor`, `upscale_mode` and `engine` (`swinir` or `ideogram4.6`). `/api/health` lists available factors in `backend_features.upscale` and `backend_features.creative_upscale`. |
+| POST | `/api/upscale` | Send `image_id`, `factor` (2 or 4) and optional `upscale_mode` (`natural` by default or `creative`). Use `parent` to append after a later chat turn while enlarging the chosen `image_id`. A saved image defaults to its own ID as parent. Creative accepts `effort` and `renderer`. Results include `action` set to `upscale`, `factor`, `upscale_mode` and `engine` (`swinir` or `ideogram4.6`). `/api/health` lists available factors in `backend_features.upscale` and `backend_features.creative_upscale`. |
 | POST | `/api/expand` | Send `image_id`, `margins` with integer `left`, `top`, `right`, `bottom` pixel counts, and optional `message`. At least one margin must be positive. Optional `selection` specifies `x`, `y`, `width` and `height` in whole source pixels from the top left. Margins are added to the selection size. Brush masks are unsupported. Jobs and history report `edit_method` as `expand` and, for a rectangle, `selection_bounds` as `[left, top, right, bottom]` with exclusive right and bottom edges. |
-| POST | `/api/variations` | Send a saved `image_id` where history reports `can_vary`, plus `count` (2 or 4). Always returns HTTP 202. Poll `/api/jobs` for each ID in `items`. Each job records `meta.variation_of`. |
+| POST | `/api/variations` | Send a saved `image_id` where history reports `can_vary`. For a single version, supply `seed` (integer from 0 through 9007199254740991) and optionally `count: 1`. For a random batch, use `count: 2` or `count: 4` without a seed. On success, HTTP 202 returns `item` for the first job and `items` for a batch. Poll `/api/jobs` for progress. Each job records `meta.variation_of`. |
 | POST | `/api/upload` | Send raw image bytes, up to 25 MB. Returns `image_id`, `width` and `height` after applying the photo’s orientation. |
 | POST | `/api/edit` | Send `message` and the base `image_id`. Set `parent` to its generated image ID to continue a thread. Omit `parent` for a new thread from an upload. Send additional IDs in order as `reference_image_ids`. The single-reference field `reference_image_id` also works. Optional settings include `seed`, `edit_size` and `lora`. |
 | GET | `/api/history` | Returns turns in `items` with thread links in `meta.parent`. Text turns contain `reply`. Filter by `image_url` for the gallery. `meta.attachments` records the chat uploads. The numbers in `meta.render_prompt` refer to `init_image` followed by `reference_images` in render order. |
@@ -176,19 +201,19 @@ Set `effort` to `fast`, `auto` (default) or `thinking` on a chat or render reque
 
 Each `text` event contains the full response so far in `text`. Replace the previous preview. The `done` event includes `id` and `action` (`chat`, `generate`, `edit` or `upscale`). Use that `id` as the next message's `parent`, including after a text reply.
 
-Completed chat turns include `reply` and a `suggested_actions` array in the stream, jobs and history. It can be empty. An `edit` or `generate` action includes the saved `instruction`. Each `select_image` action includes an `image_id` without the PNG suffix. The existing `offer` and `choices` fields remain available.
+Completed chat turns include `reply` and `decision` in the stream, jobs and history.
 
-To select a thumbnail, send `{"message":"Image 2","parent":"TURN_ID","mode":"auto","choice_id":"0123456789ab"}` to `/api/chat` without other images. Use an ID from that parent’s `select_image` actions. The ID determines the selection. To select by number instead, send the one-based number as the message and omit `choice_id`.
 
-To accept a saved proposal directly, send `{"message":"Apply changes","parent":"TURN_ID","mode":"edit","accept_offer":true}` to `/api/chat`. Match `mode` to the parent’s `offer` (`edit` or `generate`) and omit image IDs. The saved proposal supplies the instructions and images. To change the plan, send the new instructions as an ordinary message.
 
 Completed turns expose `canvas`, the active image ID or `null`. Wait while `canvas_pending` is true before numbering new attachments. A chat turn’s `decision` records how the request was interpreted. Its `action` records what the app actually did, including a text clarification if it could not identify the requested image.
 
-Failed jobs and streamed errors may include `error_code` (`invalid_request`, `reference_limit`, `memory_budget`, `out_of_memory`, `worker_exit`, `worker_timeout` or `inference_failed`). When `retry` is present, display its `width` and `height` and merge `retry.changes` into the original request if the user opts in. Memory availability can change between attempts. Only uploads sent to `/api/upload?draft=1` opt in to expiry.
+Failed jobs and streamed errors may include `error_code` (`invalid_request`, `reference_limit`, `memory_budget`, `out_of_memory`, `worker_exit`, `worker_timeout` or `inference_failed`). When `retry` is present, display its `width` and `height` and merge `retry.changes` into the original request if the user opts in. When a failed chat render supplies `retry_of`, send that ID with the same mode and parent to reuse the resolved request while the failed job is still available. Memory availability can change between attempts. Only uploads sent to `/api/upload?draft=1` opt in to expiry.
 
-`/api/chat`, `/api/generate` and `/api/regenerate` accept `creative_freedom` as `low` (default), `medium` or `high`. The field appears on eligible completed images and in history. Regenerations keep the same `meta.parent` and record `meta.regenerated_from`. When the original prompt started a chat, `meta.variant_root` links the alternative back to the original root.
+`/api/chat`, `/api/generate` and `/api/regenerate` accept `creative_freedom` as `low` (default) or `high`. The field appears on eligible completed images and in history. Regenerations keep the same `meta.parent` and record `meta.regenerated_from`. When the original prompt started a chat, `meta.variant_root` links the alternative back to the original root.
 
 To submit without holding a connection open, send the header `Prefer: respond-async` on a chat, generation, regeneration, upscale, expand or edit request. HTTP 202 returns `job_id` and the queued `item`. Poll `/api/jobs` for the current `reply` and status. Use the queued ID as `parent` for a follow-up. Wait for completion before regenerating.
+
+On `/api/chat` with a pinned image, `/api/edit` and `/api/expand`, pass the source chat's root ID as `branch_origin` to start a separate chat through the saved `image_id`. The async response includes the branch link and the queued job in `items`. To retry a failed job in that chat, omit `branch_origin` and set `parent` to the returned `item.meta.parent`.
 
 The live queue retains every queued or running request and the 128 most recent finished entries, including failures and branch links. Older successful turns remain in `/api/history`. When a polling cursor expires, the response includes all retained jobs and sets `history_required` to true. A job missing from both history and the refreshed queue has no recoverable result.
 
@@ -238,7 +263,7 @@ async function render(route, body) {
 }
 
 const first = await render("generate", { message: "A red ceramic teapot on a table" });
-const variation = await render("regenerate", { image_id: first.image_id, creative_freedom: "medium" });
+const variation = await render("regenerate", { image_id: first.image_id, creative_freedom: "high" });
 console.log(base + variation.image_url);
 const edit = await render("edit", {
   message: "Make the teapot blue",
@@ -258,6 +283,11 @@ const batch = await fetch(base + "/api/variations", {
   body: JSON.stringify({ image_id, count: 2 })
 });
 console.log((await batch.json()).items.map(item => item.id));
+const single = await fetch(base + "/api/variations", {
+  method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ image_id, seed: 42 })
+});
+console.log((await single.json()).item.id);
 ```
 
 ### Python
@@ -287,7 +317,7 @@ branch.raise_for_status()
 print(render("chat", message="Render the second one.", parent=branch.json()["item"]["id"]))
 
 first = render("generate", message="A red ceramic teapot on a table")
-variation = render("regenerate", image_id=first["image_id"], creative_freedom="medium")
+variation = render("regenerate", image_id=first["image_id"], creative_freedom="high")
 print(base + variation["image_url"])
 edit = render("edit", message="Make the teapot blue",
               image_id=first["image_id"], parent=first["image_id"])
@@ -299,6 +329,9 @@ print(render("expand", image_id=image_id, selection=dict(x=16, y=0, width=992, h
 batch = requests.post(base + "/api/variations", json=dict(image_id=image_id, count=2))
 batch.raise_for_status()
 print([item["id"] for item in batch.json()["items"]])
+single = requests.post(base + "/api/variations", json=dict(image_id=image_id, seed=42))
+single.raise_for_status()
+print(single.json()["item"]["id"])
 ```
 
 ### curl
@@ -315,11 +348,12 @@ Generate an image, then replace `IMAGE_ID` with the ID from its `done` event. To
 
 ```sh
 curl -N -H 'Content-Type: application/json' -d '{"message":"A red ceramic teapot on a table"}' http://127.0.0.1:8123/api/generate
-curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","creative_freedom":"medium"}' http://127.0.0.1:8123/api/regenerate
+curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","creative_freedom":"high"}' http://127.0.0.1:8123/api/regenerate
 curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","parent":"IMAGE_ID","message":"Make the teapot blue"}' http://127.0.0.1:8123/api/edit
 curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","factor":2,"upscale_mode":"natural"}' http://127.0.0.1:8123/api/upscale
 curl -N -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","selection":{"x":16,"y":0,"width":992,"height":1024},"margins":{"left":128,"top":0,"right":128,"bottom":0}}' http://127.0.0.1:8123/api/expand
 curl -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","count":2}' http://127.0.0.1:8123/api/variations
+curl -H 'Content-Type: application/json' -d '{"image_id":"IMAGE_ID","seed":42}' http://127.0.0.1:8123/api/variations
 curl http://127.0.0.1:8123/api/jobs
 curl --data-binary @reference.png http://127.0.0.1:8123/api/upload
 ```
@@ -333,16 +367,10 @@ python -B -m unittest discover -s backend -p "test*.py"
 npm --prefix app test
 ```
 
-Three optional checks use the installed weights. Run them separately to leave the GPU available for each one. They use synthetic conversations and a temporary output folder.
+The optional checks use the installed weights. Run them separately to leave the GPU available for each one. They use synthetic conversations and a temporary output folder.
 
 ```powershell
-$env:CHATDIFFUSION_LIVE = "1"
-python -B backend/test_live_routing.py
-python -B backend/test_reply_actions.py
-Remove-Item Env:CHATDIFFUSION_LIVE
 $env:CHATDIFFUSION_RENDER = "1"
 python -B backend/test_library.py LiveConversationTests
 Remove-Item Env:CHATDIFFUSION_RENDER
 ```
-
-The first check measures Auto decisions with the local encoder. The second checks which completed replies should offer buttons and reports the warm median time. The third asks for ideas, writes a prompt for one idea, renders it, asks for a critique and explanation, then applies the saved edit. It checks the selected prompt, image IDs and output files. Visual quality still needs human review.

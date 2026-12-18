@@ -31,7 +31,7 @@ function resolveBackendUrl() {
   return fallback;
 }
 const BACKEND_URL = resolveBackendUrl();
-const BUILD = "53";
+const BUILD = "60";
 const backend = new BackendClient(BACKEND_URL);
 
 function submit(body, route) {
@@ -45,18 +45,11 @@ function submit(body, route) {
   const message = typeof body?.message === "string" ? body.message.trim() : "";
   if (!message) throw new Error("Enter a prompt.");
   const validId = value => typeof value === "string" && /^[a-f0-9]{12}$/.test(value);
-  if (body.accept_offer !== undefined && (!chat || typeof body.accept_offer !== "boolean" || body.layout))
-    throw new Error("Only chat can accept a proposal.");
-  if (body.choice_id !== undefined && (!chat || !validId(body.choice_id) || body.layout || body.accept_offer))
-    throw new Error("Choose one image from the original reply.");
   const source = body.image_id;
   const parent = body.parent ?? null;
-  const legacy = body.reference_image_id;
-  if (legacy != null && !validId(legacy)) throw new Error("Invalid additional reference image ID.");
-  if (legacy != null && body.reference_image_ids !== undefined) throw new Error("Specify only one reference list.");
-  const references = body.reference_image_ids ?? (legacy && legacy !== source ? [legacy] : []);
+  const references = body.reference_image_ids ?? [];
   if (editing && !validId(source)) throw new Error("Select an image to edit.");
-  if (chat && source != null && (!validId(source) || body.mode !== "edit")) throw new Error("Pin an image only in Edit mode.");
+  if (chat && source != null && !validId(source)) throw new Error("Invalid pinned image ID.");
   if (parent !== null && !validId(parent)) throw new Error("Invalid parent image ID.");
   if (!Array.isArray(references) || !references.every(validId)) throw new Error("Invalid additional reference image ID.");
   if (route === "/generate" && (source || parent || references.length || body.selection != null)) throw new Error("Use /api/edit for reference images.");
@@ -64,17 +57,18 @@ function submit(body, route) {
       chat && !["auto", "generate"].includes(body.mode ?? "auto"))) throw new Error("Layouts apply to new images.");
   const seed = body.seed ?? Math.floor(Math.random() * 2 ** 48);
   if (!Number.isSafeInteger(seed) || seed < 0) throw new Error("Invalid seed.");
-  return backend.submit(body.layout ? "/generate" : route, {
-    instruction: body.layout ? layoutCaption(message, body.layout) : message,
+  const caption = body.layout ? layoutCaption(message, body.layout) : undefined;
+  return backend.submit(route, {
+    instruction: chat ? message : caption ?? message,
+    composition: chat && caption ? JSON.parse(caption).compositional_deconstruction : undefined,
+    retry_of: chat || editing ? body.retry_of : undefined,
     mode: chat ? (body.mode ?? "auto") : undefined,
-    accept_offer: chat ? body.accept_offer : undefined,
-    choice_id: chat ? body.choice_id : undefined,
     creative_freedom: body.creative_freedom,
     effort: body.effort, renderer: body.renderer,
     lora: body.lora, seed, width: body.width, height: body.height,
     init_image: source ? source + ".png" : undefined,
-    edit_mode: editing ? body.edit_mode : undefined,
     edit_size: editing || chat ? body.edit_size : undefined,
+    branch_origin: body.branch_origin,
     selection: body.selection,
     reference_images: references.map(id => id + ".png"),
     meta: { message, parent, edit: editing, ...(body.layout ? {layout: body.layout} : {}) }
@@ -100,7 +94,6 @@ async function generate(body, route, emit) {
     emit({type: "done", id: job_id, action: "chat", engine: job.engine || "qwen3-vl", reply: job.reply,
       effort: job.effort,
       canvas: job.canvas, decision: job.decision,
-      choices: job.choices, offer: job.offer, suggested_actions: job.suggested_actions,
       duration_ms: Date.now() - started});
     return;
   }
@@ -110,7 +103,8 @@ async function generate(body, route, emit) {
     effort: job.effort, steps: job.steps, renderer: job.renderer,
     image_id: path.posix.basename(job.image_url, ".png"),
     image_url: `/api/image?path=${encodeURIComponent(job.image_url)}`,
-    seed, width: job.width, height: job.height, edit_method: job.edit_method,
+    seed: job.seed ?? seed, width: job.width, height: job.height, edit_method: job.edit_method,
+    unchanged: job.unchanged,
     creative_freedom: job.creative_freedom ?? undefined, duration_ms: Date.now() - started
   });
 }
@@ -270,6 +264,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
     return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/stop") {
+    try {
+      const {job} = JSON.parse(await readBody(req));
+      if (typeof job !== "string" || !/^[a-f0-9]{12}$/.test(job)) return sendJson(res, 400, {error: "Invalid job."});
+      return sendJson(res, 200, await backend.submit("/stop", {job}));
+    } catch (err) {
+      return sendJson(res, err.status || 502, {error: String(err.message || err)});
+    }
   }
 
   if (req.method === "POST" && ["/api/generate", "/api/edit", "/api/chat", "/api/regenerate", "/api/branch",

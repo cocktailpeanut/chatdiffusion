@@ -16,14 +16,16 @@ function createJobQueue({items, imageUrl, rememberRequest, onChanges, onReady, o
   let cursor = 0, instance, timer;
   let polling = false, pollAgain = false, initialized = false;
 
-  function merge(batch, submitted = false) {
+  function merge(batch, source = "queue") {
     const changes = [];
     for (const update of batch) {
       const prev = items.get(update.id);
       // A poll can beat the submission response, and saved history can be
       // newer than the queue snapshot requested just before it.
-      if ((submitted && prev) || (prev?.status === "done" && update.status !== "done")) continue;
-      const item = {...prev, ...update};
+      if ((source === "submit" && prev) || (prev?.status === "done" && update.status !== "done" && source !== "history")) continue;
+      // History reflects files currently on disk. The queue only knows they once existed.
+      if (source === "queue" && prev?.image_missing) continue;
+      const item = source === "history" ? {...update} : {...prev, ...update};
       if (item.image) {
         item.image_url = imageUrl(item.id);
         item.status = "done";
@@ -65,7 +67,7 @@ function createJobQueue({items, imageUrl, rememberRequest, onChanges, onReady, o
         snapshot = await read("/api/jobs?after=0");
       }
       const resync = restarted || snapshot.history_required;
-      if (!initialized || resync) merge((await read("/api/history")).items);
+      if (!initialized || resync) merge((await read("/api/history")).items, "history");
       if (resync) {
         const present = new Set(snapshot.items.map(item => item.id));
         const lost = atStart.filter(id => active.has(id) && !present.has(id));
@@ -98,7 +100,7 @@ function createJobQueue({items, imageUrl, rememberRequest, onChanges, onReady, o
     const result = await response.json();
     if (!response.ok || !result.item) throw new Error(result.error || "Could not queue this request.");
     if (route !== "branch") rememberRequest(result.item, route, payload);
-    merge(result.items || [result.item], true);
+    merge(result.items || [result.item], "submit");
     poll();
     return items.get(result.item.id);
   }

@@ -111,23 +111,13 @@ class DownloadTests(unittest.TestCase):
 class EffortTests(unittest.TestCase):
     def test_step_policy(self):
         self.assertEqual([effort.steps(level) for level in effort.LEVELS], [6, 12, 12])
-        for args in (dict(lora="a"), dict(selection={}), dict(style=1), dict(expansion=True)):
+        for args in (dict(lora="a"), dict(selection={}), dict(expansion=True)):
             self.assertEqual(effort.steps("fast", **args), 12)
 
     def test_incomplete_reasoning_is_not_an_answer(self):
         self.assertEqual(thinking.answer_ids([1, 2]), [])
         self.assertEqual(thinking.answer_ids([1, thinking.END_THINK]), [])
         self.assertEqual(thinking.answer_ids([1, 2, thinking.END_THINK, 3]), [3])
-
-    def test_deterministic_cache_is_bounded_and_resolution_sensitive(self):
-        write = Mock(side_effect=["one", "two", "three", "four"])
-        state = {}
-        def get(prompt, w):
-            return engine46.planned_caption(state, prompt, w, 512, write)
-        self.assertEqual(get("a", 512), get("a", 512))
-        self.assertEqual(get("a", 768), "two")
-        self.assertEqual(get("b", 768), "three")
-        self.assertEqual(get("a", 512), "four")
 
     def test_apple_sampler_geometry_and_projections(self):
         text = np.zeros((1, 3, 8), np.float32)

@@ -63,7 +63,7 @@ def _smaller_retry(job, output_dir):
         grid = engine46.render_grid(w, h)
         refs = engine46.reference_plan(
             root / base, [root / name for name in job.get("reference_images", [])],
-            grid, compose=job.get("action") == "generate", style=job.get("meta", {}).get("style_reference"))
+            grid, compose=job.get("action") == "generate")
         # A smaller canvas can still exceed the limit due to unchanged extra references.
         engine46.check_edit_tokens([size for _, size in refs], engine46.LOW_MEMORY_BUDGET, grid)
     return dict(width=w, height=h, changes=changes)

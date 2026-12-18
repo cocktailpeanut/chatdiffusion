@@ -7,9 +7,12 @@ function conversationTarget(items, id) {
     failed.add(parent.id);
     parent = items.get(parent.meta?.parent);
   }
-  if (!parent || failed.has(parent.id)) return {parentId: null, base: null, pending: false};
+  if (!parent || failed.has(parent.id)) return {parentId: null, base: null, pending: false, pointed: false};
   const pending = !!parent.canvas_pending && parent.status !== "done";
-  return {parentId: parent.id, base: pending ? null : parent.canvas ?? null, pending};
+  // Branch was clicked on a picture. The server treats the first message sent
+  // under that link as a change to that picture, so the page may say so.
+  const pointed = parent.action === "branch" && parent.meta?.side === "assistant" && !!items.get(parent.meta.source)?.image_url;
+  return {parentId: parent.id, base: pending ? null : parent.canvas ?? null, pending, pointed};
 }
 
 function referencePlan({base, pending}, count, maxReferences) {
@@ -20,25 +23,13 @@ function referencePlan({base, pending}, count, maxReferences) {
   return {firstNumber:base ? 2 : 1, notice:overLimit ? "Remove an image to stay within the reference limit." : ""};
 }
 
-// Labels and display messages are presentation only. The server resolves the
-// instruction and files against the parent turn when an action is clicked.
-function replyButtons(item) {
-  const buttons = [];
-  for (const action of item.suggested_actions || []) {
-    if (action.type === "select_image") {
-      const id = action.image_id;
-      const label = "Image " + (buttons.length + 1);
-      buttons.push({label, thumbnail:id + ".png", request:{message:label, mode:"auto", choice_id:id}});
-    } else if (action.type === "edit" || action.type === "generate") {
-      const edit = action.type === "edit";
-      buttons.push({
-        label:edit ? "Apply changes" : "Generate image",
-        preview:action.instruction === item.reply ? null : action.instruction,
-        request:{message:edit ? "Apply those changes." : "Generate it.", mode:action.type, accept_offer:true}
-      });
-    }
+function parseSeed(value, required = false) {
+  const text = value.trim();
+  if (!text && !required) return undefined;
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+    throw new Error("Enter a whole-number seed from 0 to 9007199254740991.");
   }
-  return buttons;
+  return Number(text);
 }
 
 // Only consume submitted fields that haven't changed while the POST was
@@ -50,6 +41,7 @@ function remainingDraft(current, submitted) {
     draft.text = "";
     if (draft.edit_size === submitted.edit_size) draft.edit_size = "original";
     if (draft.lora === submitted.lora) draft.lora = undefined;
+    if (draft.seed === submitted.seed) draft.seed = undefined;
   }
   if (draft.mode === submitted.mode) draft.mode = "auto";
   if (draft.attachments === submitted.attachments) draft.attachments = [];
@@ -57,36 +49,40 @@ function remainingDraft(current, submitted) {
   return draft;
 }
 
-function createConversationState(byId, sourceOf, drafts) {
+function chainActivity(chain, ready) {
+  const running = chain.find(item => item.status === "running");
+  const waiting = chain.filter(item => item.status === "queued");
+  const job = running || waiting[0] || chain.findLast(item => ready.has(item.id));
+  return {job, waiting:waiting.length};
+}
+
+function createConversationState(byId, drafts) {
   const branchTips = new Map();
 
-  // Group items into edit chains via meta.parent; one card per chain.
+  function rootOf(item, roots = new Map(), depths = new Map()) {
+    let cur = item;
+    const seen = new Set();
+    while (cur.action !== "branch" && !roots.has(cur.id) && byId.has(cur.meta?.parent) && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      cur = byId.get(cur.meta.parent);
+    }
+    const root = roots.get(cur.id) || (byId.has(cur.meta?.variant_root) ? cur.meta.variant_root : cur.id);
+    let depth = depths.get(cur.id) || 0;
+    roots.set(cur.id, root);
+    depths.set(cur.id, depth);
+    for (const id of [...seen].reverse()) {
+      roots.set(id, root);
+      depths.set(id, ++depth);
+    }
+    return root;
+  }
+
+  // Every job is a turn, including upscales. A branch starts a separate card.
   function buildChains() {
-    const roots = new Map();
-    const depths = new Map();
-    const rootOf = (item) => {
-      let cur = item;
-      const seen = new Set();
-      while (cur.action !== "branch" && !roots.has(cur.id) && byId.has(cur.meta?.parent) && !seen.has(cur.id)) {
-        seen.add(cur.id);
-        cur = byId.get(cur.meta.parent);
-      }
-      const root = roots.get(cur.id) || (byId.has(cur.meta?.variant_root) ? cur.meta.variant_root : cur.id);
-      let depth = depths.get(cur.id) || 0;
-      roots.set(cur.id, root);
-      depths.set(cur.id, depth);
-      for (const id of [...seen].reverse()) {
-        roots.set(id, root);
-        depths.set(id, ++depth);
-      }
-      return root;
-    };
+    const roots = new Map(), depths = new Map();
     const chains = new Map();
-    const parents = new Set(Array.from(byId.values(), item => item.meta?.parent));
     for (const item of byId.values()) {
-      // Old upscales that became branches must keep their own place in the thread.
-      if (byId.has(sourceOf(item)) && !parents.has(item.id)) continue;
-      const root = rootOf(item);
+      const root = rootOf(item, roots, depths);
       if (!chains.has(root)) chains.set(root, []);
       chains.get(root).push(item);
     }
@@ -159,5 +155,12 @@ function createConversationState(byId, sourceOf, drafts) {
     for (const item of path) branchTips.set(item.id, tip);
   }
 
-  return {buildChains, chainOf, threadBranch, inheritedTurns, select};
+  // The selected image supplies pixels, while the conversation tip supplies history.
+  // In Gallery, resume the selected image's own path, even if another chat is open.
+  function continuation(source, activeId) {
+    const tip = activeId || threadBranch(chainOf(source), source).path.at(-1).id;
+    return conversationTarget(byId, tip).parentId || source;
+  }
+
+  return {buildChains, rootOf, chainOf, threadBranch, inheritedTurns, select, continuation};
 }

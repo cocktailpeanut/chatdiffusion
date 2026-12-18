@@ -1,3 +1,42 @@
+function resultImage(item, message, parent, priority) {
+  const image = new Image();
+  image.alt = message;
+  image.loading = priority ? "eager" : "lazy";
+  if (item.width && item.height) image.style.aspectRatio = item.width + " / " + item.height;
+  const frame = canvasButton(image, item.id, parent, "frame");
+  const retry = el("button");
+
+  // The version strip and composer already request this small preview. Keep it
+  // visible while the original loads, without starting extra requests for history.
+  const preview = priority ? new Image() : null;
+  if (preview) {
+    image.fetchPriority = "high";
+    preview.className = "result-preview";
+    preview.alt = "";
+    preview.onerror = () => {
+      preview.remove();
+      if (!retry.hidden) showFailure();
+    };
+    frame.append(preview);
+    preview.src = thumbnailUrl(item);
+  }
+  function showFailure() {
+    frame.hidden = !preview?.parentNode;
+    retry.textContent = frame.hidden ? "Image unavailable · Try again" : "Full image unavailable · Try again";
+    retry.hidden = false;
+  }
+  function load() {
+    retry.hidden = true;
+    frame.hidden = false;
+    image.src = item.image_url;
+  }
+  image.onload = () => preview?.remove();
+  image.onerror = showFailure;
+  retry.onclick = load;
+  load();
+  return {frame, retry};
+}
+
 // Uploads download directly. Saved images get a size picker when mounted.
 function imageFileControls(id, onSize) {
   const files = $("imageFiles").content.firstElementChild.cloneNode(true);
@@ -12,7 +51,7 @@ function retrySizeLabel({width, height}) {
   return "Retry at " + width + " × " + height + " px";
 }
 
-function bindResultMenu(trigger, menu, populate) {
+function bindPopoverMenu(trigger, menu, populate) {
   const available = () => Array.from(menu.querySelectorAll("button:enabled,a[href]")).filter(node => node.offsetWidth);
   menu.popover = "auto";
   trigger.popoverTargetElement = menu;
@@ -24,11 +63,16 @@ function bindResultMenu(trigger, menu, populate) {
     requestAnimationFrame(() => {
       if (!menu.matches(":popover-open")) return;
       const rect = trigger.getBoundingClientRect();
+      const space = Math.max(rect.top, innerHeight - rect.bottom) - 13;
+      menu.style.setProperty("--menu-space", space + "px");
       const left = Math.max(8, Math.min(rect.left, document.documentElement.clientWidth - menu.offsetWidth - 8));
-      const top = rect.bottom + menu.offsetHeight + 8 > innerHeight ? rect.top - menu.offsetHeight - 5 : rect.bottom + 5;
+      const top = rect.bottom + menu.offsetHeight + 13 > innerHeight ? rect.top - menu.offsetHeight - 5 : rect.bottom + 5;
       menu.style.left = left + "px";
       menu.style.top = Math.max(8, top) + "px";
-      available()[0]?.focus({preventScroll:true});
+      const choices = available();
+      const current = choices.find(node => node.getAttribute("aria-pressed") === "true") || choices[0];
+      current?.focus({preventScroll:true});
+      current?.scrollIntoView({block:"nearest"});
     });
   });
   menu.addEventListener("click", event => {
@@ -54,7 +98,6 @@ const UPSCALE_METHODS = {
 const UPSCALE_FORMATS = Object.keys(UPSCALE_METHODS).flatMap(upscale_mode =>
   [2, 4].map(factor => ({upscale_mode, factor})));
 const ORIGINAL = {factor:1};
-const DEFAULT_UPSCALE = {upscale_mode:"natural", factor:2};
 
 function upscaleName(item) {
   const method = UPSCALE_METHODS[item.upscale_mode] || UPSCALE_METHODS.legacy;
@@ -71,18 +114,14 @@ function upscaleLimit(item, {upscale_mode, factor}) {
   return w * h > 8192 ** 2 || Math.max(w, h) > 16384 ? "Too large" : "";
 }
 
-// A copy belongs to one source, method and size. Old files have no method.
-// Edits, variations and conversation ancestry always use the working image.
+// The menu indexes actual turns by conversation, source file, method and size.
+// A branch can inherit the same source photograph without sharing later results.
 function createResolutions() {
-  const copies = new Map(), selected = new Map();
-  const submitting = new Set(), downloads = new Set();
+  const copies = new Map(), submitting = new Set(), downloads = new Set();
   const key = (id, {upscale_mode = "legacy", factor}) => [id, upscale_mode, factor].join("/");
   const busy = item => item?.status === "queued" || item?.status === "running";
-  const copy = (item, format) => format.factor === 1 ? item : copies.get(key(item.id, format));
-  const current = item => copy(item, selected.get(item.id) || ORIGINAL) || item;
-  function source(item) {
-    const id = item.meta?.parent;
-    return id && item.action === "upscale" && [2, 4].includes(item.factor) && item.init_image === id + ".png" ? id : null;
+  function lookup(id, format) {
+    return copies.get(key(id, format));
   }
   function refresh(id) {
     document.querySelectorAll('[data-resolution-id="' + CSS.escape(id) + '"]').forEach(node => node.refresh());
@@ -99,99 +138,85 @@ function createResolutions() {
     link.click();
     link.remove();
   }
-  function failed(id, format, message, retry, save) {
-    const text = "Couldn’t upscale. " + message;
-    const source = galleryItems.get(id);
-    const factor = retry?.changes?.factor;
-    if (dialog.open && editTarget?.source === id) {
-      editor.showError(text + (factor ? " Try " + factor + "× from Image sizes." : ""));
-    } else if (source && factor) {
-      notice(text, retrySizeLabel(retry), () => request(source, {upscale_mode:format.upscale_mode, factor}, save));
-    } else notice(text);
-  }
-  // Reconstruct from saved jobs, including histories returned newest first.
   function update(item) {
-    const id = source(item);
-    if (!id) return;
+    if (!item.init_image) return;
+    const id = conversation.rootOf(item) + "/" + item.init_image.slice(0, -4);
     const k = key(id, item);
     const previous = copies.get(k);
-    if (previous && previous.id !== item.id) {
-      if (previous.image_url && !item.image_url) return;
-      if (!!previous.image_url === !!item.image_url && previous.created > item.created) return;
-    }
+    // History can arrive newest first. Ignore an older duplicate after a retry.
+    if (previous && previous.id !== item.id && previous.created > item.created) return;
     copies.set(k, item);
-    if (busy(previous) || submitting.has(k)) {
-      if (item.image_url) {
-        selected.set(id, {upscale_mode:item.upscale_mode, factor:item.factor});
-        const message = upscaleName(item) + " image ready";
-        $("announcer").textContent = message;
-        if (downloads.delete(k)) download(item);
-        else if (!dialog.open && (gallery.active || !$("turn-" + id))) {
-          notice(message, "View", () => {
-            gallery.showChat();
-            loadThread(chainOf(id), {startId:id, focusTurn:id});
-          });
+    if (item.image_url && downloads.delete(k)) download(item);
+    if (item.status === "error") downloads.delete(k);
+    if (!previous || previous.status !== item.status || previous.id !== item.id) refresh(id);
+  }
+
+  function mount(item, row, chatId, link) {
+    if (item.action === "upscale") {
+      if (!link) return;
+      link.title = "Download " + upscaleName(item) + " PNG · " + item.width + " × " + item.height;
+      link.setAttribute("aria-label", link.title);
+      return;
+    }
+    const id = chatId + "/" + item.id;
+    const copy = format => format.factor === 1 ? item : lookup(id, format);
+    async function request(format, save) {
+      const k = key(id, format), existing = copy(format);
+      if (existing?.image_url) {
+        if (save) download(existing);
+        else openJob(existing, true);
+        return;
+      }
+      if (save) {
+        downloads.add(k);
+        $("announcer").textContent = "Preparing " + upscaleName(format) + " download";
+      }
+      if (busy(existing) || submitting.has(k)) {
+        if (!save && existing) openJob(existing, true);
+        refresh(id);
+        return;
+      }
+      const at = navigation, fromEditor = editTarget;
+      const parent = conversation.continuation(item.id, gallery.active ? null : latestId);
+      submitting.add(k);
+      refresh(id);
+      try {
+        const job = await enqueue("upscale", {image_id:item.id, parent, ...format});
+        if (at !== navigation || fromEditor !== editTarget) return;
+        if (fromEditor && !save) closeEditor();
+        if (gallery.active || dialog.open) showQueued(job);
+        else {
+          // Keep text and uploads already being composed in this chat.
+          if (draftKey === parent) draftKey = job.id;
+          openJob(job);
         }
-      } else if (item.status === "error") {
-        const save = downloads.delete(k);
-        failed(id, item, item.error || "Try again.", item.retry, save);
+      } catch (err) {
+        downloads.delete(k);
+        if (fromEditor && fromEditor === editTarget) editor.showError(err);
+        else notice("Couldn’t upscale. " + err.message);
+      } finally {
+        submitting.delete(k);
+        refresh(id);
       }
     }
-    if (!previous || previous.status !== item.status || previous.id !== item.id ||
-        previous.phase !== item.phase || previous.progress?.value !== item.progress?.value) refresh(id);
-  }
-  async function request(item, format, save) {
-    const k = key(item.id, format), existing = copy(item, format);
-    if (existing?.image_url) {
-      if (save) download(existing);
-      else {
-        selected.set(item.id, format);
-        refresh(item.id);
-      }
-      return;
-    }
-    if (save) {
-      downloads.add(k);
-      $("announcer").textContent = "Preparing " + upscaleName(format) + " download";
-    }
-    if (busy(existing) || submitting.has(k)) {
-      refresh(item.id);
-      return;
-    }
-    submitting.add(k);
-    refresh(item.id);
-    try {
-      await enqueue("upscale", {image_id:item.id, parent:item.id, ...format});
-    } catch (err) {
-      downloads.delete(k);
-      failed(item.id, format, err.message);
-    } finally {
-      submitting.delete(k);
-      refresh(item.id);
-    }
-  }
-  function mount(item, row, link, image, caption) {
     const group = el("div", "resolution-actions");
-    group.dataset.resolutionId = item.id;
-    const action = el("button"), sizes = el("button", "size-picker");
-    sizes.title = "Image sizes";
-    sizes.setAttribute("aria-label", sizes.title);
-    sizes.append(icon("down"));
-    const save = el("button", "download");
-    save.title = "Download PNG";
-    save.setAttribute("aria-label", save.title);
-    save.append(...link.childNodes);
-    link.replaceWith(save);
-    const pending = format => submitting.has(key(item.id, format)) || busy(copy(item, format));
+    group.dataset.resolutionId = id;
+    const sizes = el("button", "size-picker");
+    const caption = el("span");
+    sizes.type = "button";
+    sizes.title = "Choose upscale method and size";
+    sizes.append(caption, icon("down"));
+    const pending = format => submitting.has(key(id, format)) || busy(copy(format));
     function menuFor(trigger, saving) {
       const menu = el("div", "result-menu size-menu");
       (trigger.closest("#editorFiles") || group).append(menu);
-      bindResultMenu(trigger, menu, () => {
+      bindPopoverMenu(trigger, menu, () => {
         menu.replaceChildren();
         let section;
-        for (const format of [ORIGINAL, ...UPSCALE_FORMATS]) {
+        const formats = saving ? [ORIGINAL, ...UPSCALE_FORMATS] : UPSCALE_FORMATS;
+        for (const format of formats) {
           const {upscale_mode:mode, factor} = format;
-          const file = copy(item, format);
+          const file = copy(format);
           const ready = !!file?.image_url;
           if (mode === "legacy" && !ready) continue;
           const method = UPSCALE_METHODS[mode];
@@ -203,60 +228,58 @@ function createResolutions() {
           }
           const name = factor === 1 ? "Original" : factor + "×";
           const blocked = !ready && upscaleLimit(item, format);
-          const waiting = pending(format);
-          const label = blocked ? name + " · " + blocked
-            : ready ? (saving ? "Download " : file === current(item) ? "Viewing " : "View ") + name
-            : waiting ? (saving && !downloads.has(key(item.id, format)) ? "Save when ready · " : "Preparing ") + name
-            : (saving ? "Upscale & download " : "Upscale ") + name;
+          let label, disabled = false;
+          if (blocked) {
+            label = name + " · " + blocked;
+            disabled = true;
+          } else if (ready) {
+            label = (saving ? "Download " : "View ") + name;
+          } else if (pending(format)) {
+            disabled = saving ? downloads.has(key(id, format)) : !busy(file);
+            label = disabled ? "Preparing " + name : (saving ? "Save when ready · " : "View progress · ") + name;
+          } else if (saving) {
+            label = "Upscale & download " + name;
+          } else {
+            label = (file?.status === "error" ? "Retry " : "Upscale ") + name;
+          }
           const direct = saving && ready;
           const option = direct ? downloadLink(file) : el("button");
           const dimensions = item.width * factor + " × " + item.height * factor;
           option.append(el("span", "", label), el("small", "", dimensions));
           option.setAttribute("aria-label", [method?.label, label, dimensions].filter(Boolean).join(" · "));
           if (!direct) {
-            option.disabled = !!blocked || (waiting && (!saving || downloads.has(key(item.id, format))));
-            option.onclick = () => request(item, format, saving);
+            option.disabled = disabled;
+            option.onclick = () => request(format, saving);
           }
           menu.append(option);
         }
       });
     }
-    group.append(action, sizes);
+    group.append(sizes);
     menuFor(sizes, false);
-    menuFor(save, true);
+    // Only the image viewer supplies a download link.
+    const save = link && el("button", "download");
+    if (save) {
+      save.append(...link.childNodes);
+      link.replaceWith(save);
+      menuFor(save, true);
+    }
     row.append(group);
     group.refresh = () => {
-      const visible = current(item);
-      if (image.getAttribute("src") !== visible.image_url) image.src = visible.image_url;
-      if (caption) caption.textContent = (visible === item ? "" : upscaleName(visible) + " · ") + visible.width + " × " + visible.height;
       const working = UPSCALE_FORMATS.find(pending);
-      const preparing = UPSCALE_FORMATS.find(format => downloads.has(key(item.id, format)));
-      save.title = preparing ? "Preparing " + upscaleName(preparing) + " PNG · Keep this tab open" : "Download PNG";
-      save.setAttribute("aria-label", save.title);
-      save.setAttribute("aria-busy", String(!!preparing));
-      action.disabled = !!working;
-      if (working) {
-        const job = copy(item, working);
-        const {value, max} = job?.progress || {};
-        const state = job?.status === "queued" ? "Queued" : "Upscaling";
-        action.textContent = state + " " + working.factor + "×";
-        const phase = job?.stages?.find(s => s.id === job.phase)?.label;
-        action.title = [upscaleName(working), phase, max && value + " / " + max].filter(Boolean).join(" · ");
-      } else if (visible !== item) {
-        action.textContent = "Compare " + visible.factor + "×";
-        action.title = "Compare " + upscaleName(visible) + " with the original";
-        action.onclick = () => imageActions.compare(visible);
-      } else {
-        const file = copy(item, DEFAULT_UPSCALE);
-        action.disabled = !file?.image_url && !!upscaleLimit(item, DEFAULT_UPSCALE);
-        action.textContent = file?.image_url ? "View 2×" : file?.status === "error" ? "Retry 2×" : "Upscale 2×";
-        action.title = action.disabled ? "Exceeds the image size limit" : "Natural 2× · SwinIR · " + item.width*2 + " × " + item.height*2;
-        action.onclick = () => request(item, DEFAULT_UPSCALE, false);
+      caption.textContent = working
+        ? (copy(working)?.status === "queued" ? "Queued " : "Upscaling ") + upscaleName(working)
+        : "Upscale";
+      if (save) {
+        const preparing = UPSCALE_FORMATS.find(format => downloads.has(key(id, format)));
+        save.title = preparing ? "Preparing " + upscaleName(preparing) + " PNG · Keep this tab open" : "Download PNG";
+        save.setAttribute("aria-label", save.title);
+        save.setAttribute("aria-busy", String(!!preparing));
       }
     };
     group.refresh();
   }
-  return {source, current, update, mount};
+  return {lookup, update, mount};
 }
 
 // The public job omits the original mode and mask. Keep a bounded, in-memory
@@ -265,6 +288,11 @@ const retryRequests = new Map();
 function rememberRequest(item, route, payload) {
   if (route === "variations") return;
   const request = structuredClone(payload);
+  // The queue has already created the chat. Retry only the image action.
+  if (request.branch_origin) {
+    request.parent = item.meta.parent;
+    delete request.branch_origin;
+  }
   if (route === "chat" || route === "edit") request.seed = item.seed;
   retryRequests.set(item.id, {route, request});
   if (retryRequests.size > 40) retryRequests.delete(retryRequests.keys().next().value);
@@ -289,7 +317,7 @@ function appendRecoveryActions(content, item) {
         button.disabled = true;
         button.textContent = "Queueing…";
         try {
-          const job = await enqueue(route, {...request, ...changes});
+          const job = await enqueue(route, {...request, ...changes, retry_of:item.retry_of});
           if (at === navigation) loadThread(chainOf(job.id), {startId: job.id});
         } catch (err) {
           if (at === navigation) chat.showError(err);
@@ -319,6 +347,7 @@ function createImageViewer(dialog) {
   const image = $("editorImage");
   const tools = $("editorFiles");
   let pan = null;
+  let backdropPress = null;
   let full = false;
   let direct = false;
 
@@ -335,6 +364,7 @@ function createImageViewer(dialog) {
   function setSize(actual) {
     full = actual;
     pan = null;
+    backdropPress = null;
     dialog.classList.toggle("actual-size", full);
     const button = tools.querySelector("button");
     button.querySelector("span").textContent = full ? "Fit" : "Full size";
@@ -356,6 +386,29 @@ function createImageViewer(dialog) {
   image.addEventListener("load", () => {
     $("editorResolution").textContent = image.naturalWidth + " × " + image.naturalHeight;
     center();
+  });
+
+  function onBackdrop(event) {
+    if (event.target === dialog || event.target === viewport) return true;
+    if (event.target !== image || full || !image.naturalWidth) return false;
+    // In Fit mode the img element also covers the empty space around its pixels.
+    const {left, top, width, height} = image.getBoundingClientRect();
+    const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
+    return Math.abs(event.clientX - left - width / 2) > image.naturalWidth * scale / 2 ||
+      Math.abs(event.clientY - top - height / 2) > image.naturalHeight * scale / 2;
+  }
+
+  // A pan or selection can end over the backdrop after pointer capture.
+  dialog.addEventListener("pointerdown", event => {
+    backdropPress = event.isPrimary && event.button === 0 && onBackdrop(event) && !dialog.querySelector(":popover-open")
+      ? {x:event.clientX, y:event.clientY, target:event.target} : null;
+  });
+  dialog.addEventListener("pointercancel", () => { backdropPress = null; });
+  dialog.addEventListener("click", event => {
+    const start = backdropPress;
+    backdropPress = null;
+    if (!start || start.target !== event.target || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) return;
+    if (onBackdrop(event)) closeEditor();
   });
 
   // Keep native scrolling for touch, trackpads and keyboards. Mouse users
@@ -392,7 +445,42 @@ function createImageViewer(dialog) {
 }
 
 // Saved-image tools share the conversation queue and never replace a source.
+// Branching is a destination for one submission. Opening a tool or canceling
+// it never writes to the library. Unsaved uploads have no history to inherit.
+function createBranchOption(button) {
+  let available = false, origin;
+  function select(on) {
+    button.setAttribute("aria-pressed", String(on));
+    button.replaceChildren(icon(on ? "check" : "branch"), "Branch");
+  }
+  button.onclick = () => select(button.getAttribute("aria-pressed") !== "true");
+  return {
+    set available(value) {
+      available = value;
+      button.hidden = !available || !origin;
+    },
+    reset(source, selected = false) {
+      // A saved image picked from Gallery may also be attached to a blank chat.
+      const inChat = !gallery.active && galleryItems.has(openThreadId);
+      origin = galleryItems.get(source)?.image_url
+        ? (inChat ? openThreadId : chainOf(source)?.[0].id) : undefined;
+      button.hidden = !available || !origin;
+      select(selected);
+    },
+    get origin() {
+      return !button.hidden && button.getAttribute("aria-pressed") === "true" ? origin : undefined;
+    }
+  };
+}
+
+function showImageJob(job, branchOrigin) {
+  if (branchOrigin) openJob(job);
+  else if (gallery.active) showQueued(job);
+  else loadThread(chainOf(job.id), {startId:job.id});
+}
+
 function createImageActions() {
+  const actions = {controls, choose, compare, seededVariation:false};
   const expand = $("expandDialog");
   const apply = $("expandApply");
   const stage = $("expandStage");
@@ -432,8 +520,16 @@ function createImageActions() {
     const commit = el("button", "action-commit");
     footer.append(cancel, commit);
     panel.append(header, help, options, error, footer);
-    let selected = choices.find(choice => !choice.disabled);
+    let selected = choices.find(choice => choice.preferred && !choice.disabled) || choices.find(choice => !choice.disabled);
     for (const choice of choices) {
+      if (choice.field) {
+        choice.field.hidden = choice !== selected;
+        choice.field.oninput = () => { error.textContent = ""; };
+        choice.field.onkeydown = event => {
+          if (event.key === "Enter") { event.preventDefault(); commit.click(); }
+        };
+        error.before(choice.field);
+      }
       const label = el("label");
       const input = el("input");
       input.type = "radio";
@@ -442,7 +538,9 @@ function createImageActions() {
       input.disabled = !!choice.disabled;
       input.checked = selected === choice;
       input.onchange = () => {
+        if (selected?.field) selected.field.hidden = true;
         selected = choice;
+        if (selected.field) selected.field.hidden = false;
         commit.textContent = confirm(choice.value);
         error.textContent = "";
       };
@@ -457,6 +555,7 @@ function createImageActions() {
       if (!selected || commit.disabled) return;
       cancel.disabled = commit.disabled = true;
       options.inert = true;
+      if (selected.field) selected.field.readOnly = true;
       commit.textContent = "Queueing…";
       error.textContent = "";
       try {
@@ -466,8 +565,9 @@ function createImageActions() {
       } finally {
         cancel.disabled = commit.disabled = false;
         options.inert = false;
+        if (selected.field) selected.field.readOnly = false;
         commit.textContent = confirm(selected.value);
-        if (panel.open) commit.focus();
+        if (panel.open) (selected.field || commit).focus();
       }
     };
     panel.oncancel = e => { if (commit.disabled) e.preventDefault(); };
@@ -490,7 +590,7 @@ function createImageActions() {
     sending = true;
     submitting.add(origin);
     if (fromEditor) fromEditor.sending = true;
-    apply.disabled = true;
+    $("expandBranch").disabled = apply.disabled = true;
     editor.updateButton();
     chat.updateButton();
     let job;
@@ -500,7 +600,7 @@ function createImageActions() {
       sending = false;
       submitting.delete(origin);
       if (fromEditor) fromEditor.sending = false;
-      apply.disabled = false;
+      $("expandBranch").disabled = apply.disabled = false;
       editor.updateButton();
       chat.updateButton();
     }
@@ -508,8 +608,27 @@ function createImageActions() {
     else chooser?.close();
     if (at !== navigation || fromEditor !== editTarget) return;
     if (fromEditor) closeEditor();
-    if (gallery.active) showQueued(job);
-    else loadThread(chainOf(job.id), {startId: job.id});
+    showImageJob(job, params.branch_origin);
+  }
+
+  function variations(item, parent) {
+    const choices = [2, 4].map(value => ({value, label: value + " random variations"}));
+    const seed = el("input");
+    if (actions.seededVariation) {
+      seed.name = "seed";
+      seed.inputMode = "numeric";
+      seed.autocomplete = "off";
+      seed.placeholder = "Enter seed";
+      seed.setAttribute("aria-label", "Variation seed");
+      choices.push({value: 1, label: "Use a seed", field: seed});
+    }
+    choose({
+      title: "Variations",
+      description: "Reuse the saved image instructions and references. The new versions appear in this chat.",
+      choices,
+      confirm: count => count === 1 ? "Create variation" : "Queue " + count + " variations",
+      submit: count => submit("variations", item, parent, count === 1 ? {count, seed: parseSeed(seed.value, true)} : {count})
+    });
   }
 
   function controls(item, parent, selectionEditor) {
@@ -530,13 +649,7 @@ function createImageActions() {
       button("Compare", "Compare with the original", () => compare(item));
     }
     if (item.can_vary) {
-      button("Variations", "Try new seeds", () => choose({
-        title: "Variations",
-        description: "Reuse this description and its references with new seeds. Switch versions in this chat.",
-        choices: [2, 4].map(value => ({value, label: value + " variations"})),
-        confirm: count => "Queue " + count + " variations",
-        submit: count => submit("variations", item, parent, {count})
-      }));
+      button("Variations", "Try another seed", () => variations(item, parent));
     }
     if (!galleryItems.get(item.id)?.image_url) button("Upscale", "Enlarge with SwinIR or Ideogram", () => choose({
       title: "Upscale",
@@ -662,7 +775,9 @@ function createImageActions() {
       ? "The rectangle stays intact. Everything around it is generated anew."
       : "The original stays intact. Only the new area will be filled.";
     apply.textContent = selection ? "Expand selection" : "Expand canvas";
-    $("expandPrompt").value = selection ? editor.field.value : "";
+    const fromEditor = editTarget?.source === item.id;
+    expandBranch.reset(item.id, fromEditor && !!editBranch.origin);
+    $("expandPrompt").value = fromEditor ? editor.field.value : "";
     expand.showModal();
     if (selection) {
       // Give small selections a valid initial canvas even below the model's minimum.
@@ -691,7 +806,8 @@ function createImageActions() {
     $("expandError").textContent = "";
     try {
       await submit("expand", target.item, target.parent, {
-        selection: target.selection, margins: margins(), message: $("expandPrompt").value.trim()
+        selection: target.selection, margins: margins(), message: $("expandPrompt").value.trim(),
+        branch_origin: expandBranch.origin
       });
     } catch (err) {
       draw();
@@ -704,6 +820,7 @@ function createImageActions() {
   const slider = $("compareSlider"), bar = $("compareBar"), zoom = $("compareZoom");
   const before = $("compareOriginal"), after = $("compareResult");
   let result = null, full = false, pan = null, dx = 0, dy = 0;
+  let splitStart = 0, splitWidth = 0;
   let unavailable = "";
   viewport.setAttribute("role", "group");
   viewport.setAttribute("aria-label", "Image comparison");
@@ -722,14 +839,19 @@ function createImageActions() {
     for (const img of [before, after]) {
       Object.assign(img.style, {width: rw + "px", height: rh + "px", left: x + "px", top: y + "px"});
     }
-    const cut = w * slider.value / 100;
+    // Map both the range and pointer to the visible image, excluding the gutters.
+    splitStart = Math.max(0, x);
+    splitWidth = Math.min(w, x + rw) - splitStart;
+    const cut = splitStart + splitWidth * slider.value / 100;
     bar.style.left = cut + "px";
+    bar.style.top = Math.max(0, y) + "px";
+    bar.style.bottom = Math.max(0, h - y - rh) + "px";
     before.style.clipPath = "inset(0 " + clamp(x + rw - cut, 0, rw) + "px 0 0)";
     zoom.setAttribute("aria-pressed", String(full));
     viewport.classList.toggle("zoomed", full);
     $("compareHelp").textContent = unavailable || (full
-      ? "Drag or use arrow keys to pan. Move the divider to compare."
-      : "Drag across the image to compare. Choose 100% to inspect individual pixels.");
+      ? "Drag or use arrow keys to pan. Drag the divider to compare."
+      : "Drag to compare. Choose 100% to inspect pixels.");
   }
   function compare(item) {
     result = item;
@@ -753,7 +875,7 @@ function createImageActions() {
   };
   viewport.onpointermove = e => {
     if (e.pointerId !== pan?.pointer) return;
-    if (pan.split) slider.value = 100 * (e.clientX - viewport.getBoundingClientRect().left) / viewport.clientWidth;
+    if (pan.split) slider.value = 100 * (e.clientX - viewport.getBoundingClientRect().left - splitStart) / splitWidth;
     else {
       dx = e.clientX - pan.x;
       dy = e.clientY - pan.y;
@@ -796,5 +918,5 @@ function createImageActions() {
     after.removeAttribute("src");
   };
   new ResizeObserver(redraw).observe(viewport);
-  return {controls, choose, compare};
+  return actions;
 }
