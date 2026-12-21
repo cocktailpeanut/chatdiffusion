@@ -12,6 +12,21 @@ import server
 
 
 class FreedomTests(unittest.TestCase):
+    def test_mac_writer_reads_the_system_prompts_from_comfyui(self):
+        import mlx_text
+        node = Path(self.enterContext(tempfile.TemporaryDirectory())) / "nodes_ideogram4.py"
+        node.write_text("import torch\nMAGIC_PROMPT_T2I_BRIEF = 'brief\\n'\nMAGIC_PROMPT_T2I_CAPTION = 'cap' 'tion'\n"
+                        "MAGIC_PROMPT_EDIT = \"edit\"\ndef f():\n    MAGIC_PROMPT_EDIT = 'not this'\n", encoding="utf-8")
+        ig = mlx_text.Ideogram(node)
+        self.assertEqual((ig.MAGIC_PROMPT_T2I_BRIEF, ig.MAGIC_PROMPT_T2I_CAPTION, ig.MAGIC_PROMPT_EDIT),
+                         ("brief\n", "caption", "edit"))
+        node.write_text("MAGIC_PROMPT_T2I_BRIEF = 'brief'\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "MAGIC_PROMPT_T2I_CAPTION"):
+            mlx_text.Ideogram(node)
+        self.assertEqual(ig.magic_prompt_aspect_ratio(1366, 768), "683:384")
+        self.assertEqual(ig.magic_prompt_aspect_ratio(4000, 500), "6:1")
+        self.assertEqual(ig.extract_first_json_object('{bad {"b": [1, {"c": 2}]} tail}'), {"b": [1, {"c": 2}]})
+
     def test_every_written_prompt_loads_the_adapter(self):
         def steps(prompt, editing=False):
             return [s["id"] for s in engine46.render_stages(prompt, editing)]

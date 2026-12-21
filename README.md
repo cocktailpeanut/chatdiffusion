@@ -24,28 +24,31 @@ The selector beside the composer starts on **Auto**. It applies to new requests 
 | Auto | Uses the installed Instruct model | 12 Euler steps |
 | Thinking | Uses the optional Qwen3-VL 8B Thinking model for discussion, critique and planning | The same 12 steps as Auto |
 
-All three use Instruct to decide what to do with a message and which pictures it involves. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Natural upscaling runs independently of effort. Creative uses the selected renderer and step count with a fixed instruction.
+All three use Instruct to decide what to do with a message and which pictures it involves. Thinking gives the model more time to plan in words. A direct render uses the existing image pipeline. Fast previews may lose fine detail or change lettering. Natural upscaling runs independently of effort. Creative uses the selected step count with a fixed instruction.
 
 Choosing **Thinking** checks local files first. **Download** fetches about 5.76 GB from [mlx-community/Qwen3-VL-8B-Thinking-4bit](https://huggingface.co/mlx-community/Qwen3-VL-8B-Thinking-4bit/tree/e68aa09bc7df2d41ba8f96e4f12118097b61d19a). Closing the dialog before confirming leaves the previous effort selected. You can close it during a download and keep working. Open **Image settings → Manage Thinking** to check progress, pause, resume or remove the files. After closing the dialog, select Thinking again when the download finishes. Removal waits until no requests or downloads are using the files.
 
 The two files are verified by SHA-256 and kept in `edit-runtime/ComfyUI/models/chatdiffusion/thinking`. Inference runs locally. The download size understates memory use. Comfy expands the 4-bit weights in memory and uses INT8 for language projections on supported NVIDIA GPUs. Other devices use the expanded weights, which can require over 17 GB of memory in addition to the installed encoder. Thinking can be slow, especially with CPU offload. Only the final answer is shown or saved. If the model reaches its limit without finishing, try a shorter request or Auto.
 
-### Experimental Apple Silicon renderer
+### Apple Silicon
 
-On an Apple Silicon Mac with macOS 14 or newer and the BF16 weights installed, stop the app and select **Install MLX (experimental)** in Pinokio. This optional installer puts [mflux](https://github.com/felix-ab/mflux/tree/9bd12ded5edc438676453c09a48f152ed20a82b1) and MLX in `edit-runtime/mlx-env`. It reuses the existing image weights. Restart and choose **Image settings → Renderer → MLX (experimental)**. Standard stays the default.
+On an Apple Silicon Mac with macOS 14 or newer, ChatDiffusion runs chat, Magic Prompt, Thinking and rendering in one [MLX](https://github.com/ml-explore/mlx) process. It does not use PyTorch for these tasks. [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) runs Qwen3-VL from the 8-bit [mlx-community/Qwen3-VL-8B-Instruct-8bit](https://huggingface.co/mlx-community/Qwen3-VL-8B-Instruct-8bit/tree/a0093b9b5fda6f76ddd4a462c6830ae7c4fe47ec) checkpoint. The same weights encode the image prompt, and they write Magic Prompt instructions with Ideogram's Magic Prompt adapter. [mflux 0.25.0 with fused attention for Ideogram 4.6](https://github.com/cocktailpeanut/mflux/tree/26d2f1ddfeedc4c8791ecd0de5fe544b72fca1d9) runs the Ideogram 4.6 image model and the VAE from the BF16 files. Every platform runs the same job flow, `backend/pipeline.py`: which pictures an edit reads, how Magic Prompt prepares the prompt, what the image model starts from, when Snapback runs and how the result is finished. The Mac supplies MLX's inference for those steps, as Windows and Linux supply ComfyUI's, so chat, edits, selections, expansions, references and LoRAs behave the same everywhere. `backend/test_pipeline.py` checks that both runtimes go through that flow. `backend/test_mac_parity.py` checks the Mac's token sampling, picture preprocessing, Magic Prompt, scheduler, noise, masked sampling and Snapback against ComfyUI's own code. Results still differ slightly from an NVIDIA PC: the Mac reads the BF16 image model and an 8-bit Qwen where NVIDIA reads 4-bit weights, and MLX draws different random numbers than PyTorch, so the same seed writes a different Magic Prompt instruction. Natural upscaling uses SwinIR in ComfyUI.
 
-The installer checks Metal and samples a tiny test model with zero, one and two references. If the MLX option is missing after an update, check the BF16 installation and rerun **Install MLX (experimental)**. The check runs locally and needs no additional image weights.
+**Install** sets this up in `edit-runtime/mlx-env` and `edit-runtime/mlx-models`. It skips the 17.5 GB BF16 Qwen3-VL encoder, which only the ComfyUI pipeline reads. Model downloads total about 29.6 GB: 18.6 GB for the image model, 9.9 GB for the 8-bit Qwen3-VL, and 1.2 GB for the VAE, Magic Prompt adapter and SwinIR checkpoints. The installer verifies the Qwen3-VL files by SHA-256 and samples a tiny test model on Metal with zero, one and two references. If **Start** reports that image generation is unavailable, run **Install** again. Intel Macs and macOS 13 keep the ComfyUI pipeline and its BF16 encoder.
 
-MLX runs the diffusion steps with 4-bit linear layers. The normal pipeline handles Qwen, the VAE and compositing. LoRAs, selections and expansions use Standard. Check the image details for the renderer and step count. MLX and Standard can produce different pictures with the same seed. If MLX fails or produces artifacts, choose Standard and retry.
+On a 64 GB M1 Max running macOS 27.2, MLX matched ComfyUI on the same seed and settings at 12 steps. The table compares the two outputs as PSNR, where higher means closer. Above 50 dB the pictures are visually identical. Around 36 dB they differ in fine detail, because the long text-to-image and selection runs accumulate small numerical differences.
 
-On a 64 GB M1 Max running macOS 27.2, the integrated renderer produced a 1024 × 1024 poster and recolored a train in a fixed reference. Each job used a fresh worker, a prepared caption and seed 20261214. Times include model loading, encoding, sampling, decoding and saving. These are single observations. Performance varies with the image and system load.
+| Job | PSNR |
+| --- | ---: |
+| Text to image | 36.9 dB |
+| Reference edit | 57.4 dB |
+| Selection edit | 36.3 dB |
+| Expansion | 53.0 dB |
+| Composition from references | 56.7 dB |
+| Creative upscale | 55.9 dB |
+| LoRA | 35.6 dB |
 
-| Job | MLX | Standard (MPS) |
-| --- | ---: | ---: |
-| Auto generation, 12 steps | 486 s | 510 s |
-| Auto reference edit, 12 steps | 590 s | 635 s |
-
-Both edits preserved the title pixel for pixel. Standard changed fewer pixels outside the train area. Generation spent about 446 seconds sampling with MLX and 447 with Standard, so most of the time difference came from other stages.
+Another app was using the GPU during the timing runs, so the times are rough. Sampling a 512 × 512 image took 44 seconds with MLX and 140 seconds with ComfyUI. Magic Prompt writing took 14 to 63 seconds with MLX and 52 to 249 seconds with ComfyUI. The MLX worker plans for at most half of the Mac's memory, so macOS and other apps keep the rest. When a picture would not fit there with MLX's default attention, the image model uses MLX's fused attention kernel instead. Its memory grows with the picture's size rather than with the square of it, so large edits fit, but each step takes longer. Before loading a model, the worker also checks macOS's memory pressure. If it stays high after ChatDiffusion unloads the models the step does not need, other apps are using the memory, and the job stops with `memory_pressure` instead of making macOS move them to disk. On a 64 GB Mac the Qwen3-VL model and the image model take turns. A 1080 × 765 edit with Magic Prompt peaked at a 23 GB worker footprint. The 8-bit image model loads instead of the BF16 one when the BF16 model, the VAE and 7 GB of headroom exceed that half.
 
 ## Start a conversation
 
@@ -190,7 +193,7 @@ When you send a prompt, the seed can affect both the written image instructions 
 
 Use the origin shown in **Open Web UI**. The examples use `http://127.0.0.1:8123` as a placeholder. Chat, generation and edit requests return newline-delimited JSON. Read through the final `done` or `error` event. Image results include `image_id`, `image_url`, `width` and `height`. Diffusion renders also include `seed`.
 
-Set `effort` to `fast`, `auto` (default) or `thinking` on a chat or render request. Set `renderer` to `comfy` (default) or `mlx` when `/api/health` reports `backend_features.mlx`. Check the completed job's `engine`, `steps` and `renderer` for what ran. A chat request that needs a missing Thinking model returns HTTP 409. Submitting a job never starts a download.
+Set `effort` to `fast`, `auto` (default) or `thinking` on a chat or render request. The installation sets the renderer: `mlx` on Apple Silicon with macOS 14 or newer, where `/api/health` reports `backend_features.mlx`, and `comfy` elsewhere. An optional `renderer` field must match it. Check the completed job's `engine`, `steps` and `renderer` for what ran. A chat request that needs a missing Thinking model returns HTTP 409. Submitting a job never starts a download.
 
 | Method | Path | Request or response |
 | --- | --- | --- |
@@ -218,7 +221,7 @@ Completed chat turns include `reply` and `decision` in the stream, jobs and hist
 
 Completed turns expose `canvas`, the active image ID or `null`. Wait while `canvas_pending` is true before numbering new attachments. A chat turn’s `decision` records how the request was interpreted. Its `action` records what the app actually did, including a text clarification if it could not identify the requested image.
 
-Failed jobs and streamed errors may include `error_code` (`invalid_request`, `reference_limit`, `memory_budget`, `out_of_memory`, `worker_exit`, `worker_timeout` or `inference_failed`). When `retry` is present, display its `width` and `height` and merge `retry.changes` into the original request if the user opts in. When a failed chat render supplies `retry_of`, send that ID with the same mode and parent to reuse the resolved request while the failed job is still available. Memory availability can change between attempts. Only uploads sent to `/api/upload?draft=1` opt in to expiry.
+Failed jobs and streamed errors may include `error_code` (`invalid_request`, `reference_limit`, `memory_budget`, `memory_pressure`, `out_of_memory`, `worker_exit`, `worker_timeout` or `inference_failed`). When `retry` is present, display its `width` and `height` and merge `retry.changes` into the original request if the user opts in. When a failed chat render supplies `retry_of`, send that ID with the same mode and parent to reuse the resolved request while the failed job is still available. Memory availability can change between attempts. Only uploads sent to `/api/upload?draft=1` opt in to expiry.
 
 `/api/chat`, `/api/generate` and `/api/regenerate` accept `creative_freedom` as `low` (default) or `high`. The field appears on eligible completed images and in history. Regenerations keep the same `meta.parent` and record `meta.regenerated_from`. When the original prompt started a chat, `meta.variant_root` links the alternative back to the original root.
 

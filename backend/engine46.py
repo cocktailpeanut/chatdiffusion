@@ -3,12 +3,11 @@
 import json
 import math
 import os
-import platform
 import sys
-import traceback
+from contextlib import contextmanager, nullcontext
 
 import creative_freedom
-from job_errors import InferenceError, failure_code
+from job_errors import InferenceError
 from render_process import CORE, PROJECT, PYTHON, InferenceSession
 from verify_weights import WEIGHTS, weight_ready
 
@@ -61,11 +60,14 @@ def weight_names():
     return WEIGHTS[profile + "_dit"]["name"], WEIGHTS[profile + "_encoder"]["name"]
 
 
+def runtime():
+    """mlx: the Apple Silicon worker (mac_engine.py) on macOS 14 or newer. comfy: this worker, everywhere else."""
+    from mlx_runtime import supported
+    return "mlx" if supported() else "comfy"
+
+
 def mlx_available():
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        return False
-    from mlx_sampler import verified
-    return verified() and weight_names()[0] == WEIGHTS["bf16_dit"]["name"] and available()
+    return runtime() == "mlx" and available()
 
 
 def gpu_budget(free, total):
@@ -92,6 +94,11 @@ def check_edit_tokens(sizes, budget, output_size=None):
 def available():
     if not PYTHON.is_file() or not (CORE / "comfy_extras/nodes_ideogram4.py").is_file():
         return False
+    if runtime() == "mlx":
+        # ComfyUI's BF16 image model, autoencoder and Magic Prompt LoRA, with the MLX runtime's own 8-bit Qwen.
+        from mlx_runtime import verified
+        return verified() and all(weight_ready(p) for p in (
+            MODELS / "diffusion_models" / WEIGHTS["bf16_dit"]["name"], MODELS / "vae" / VAE, MODELS / "loras" / MAGIC_PROMPT))
     dit, encoder = weight_names()
     return all(weight_ready(p) for p in (
         MODELS / "diffusion_models" / dit, MODELS / "text_encoders" / encoder,
@@ -206,242 +213,218 @@ def load_encoder():
 
 
 def render(request, budget, state, phase, progress):
-    import gc
-    import numpy as np
-    import torch
-    from PIL import Image, ImageOps
-    import nodes
-    import comfy.model_management as mm
-    import comfy.utils
-    from comfy.text_encoders.token_stream import stream_generated_tokens
-    from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
-    from comfy_extras.nodes_edit_model import ReferenceLatent, ReferenceMultiLatent
-    from comfy_extras.nodes_flux import EmptyFlux2LatentImage
-    from comfy_extras.nodes_ideogram4 import Ideogram46MagicPrompt, Ideogram46Snapback, Ideogram4Scheduler
+    """One image job on ComfyUI: pipeline.render, which every runtime shares, with ComfyUI's steps."""
+    import pipeline
 
-    width, height = request["width"], request["height"]
-    steps = request.get("steps", 12)
-    def load_reference(path, size, *, stretch=False):
-        if isinstance(path, Image.Image):
-            source = path
-        else:
-            with Image.open(path) as image:
-                source = image.convert("RGB")
-        if source.size != size:
-            source = (source.resize(size, Image.Resampling.LANCZOS) if stretch else
-                      ImageOps.pad(source, size, method=Image.Resampling.LANCZOS))
-        pixels = np.asarray(source, dtype=np.float32)
+    return pipeline.render(request, ComfySteps(budget, state), phase, progress)
+
+
+class ComfySteps:
+    """One image job's inference on ComfyUI, in the order pipeline.render asks for it."""
+
+    # creative_freedom.single_pass reads ComfyUI's Ideogram module itself.
+    ideogram = None
+
+    def __init__(self, budget, state):
+        self.budget, self.state = budget, state
+
+    def check_memory(self, width, height, references):
+        """Nothing to check here: ComfyUI offloads models and falls back to tiled VAE passes when memory runs
+        short, and check_edit_tokens already refused what failed on the smallest GPU profile."""
+
+    def picture(self, image):
+        import numpy as np
+        import torch
+
+        pixels = np.asarray(image, dtype=np.float32)
         return torch.from_numpy(pixels).div_(255.0)[None]
 
-    images = {}
-    base_size = (width, height)
-    expansion = request.get("expansion")
-    selected = request.get("selection") is not None and not expansion
-    upscale_factor = request.get("upscale_factor")
-    compose = request.get("compose") or bool(upscale_factor)
-    if request.get("reference"):
-        primary = request["reference"]
-        if expansion:
-            import image_actions
-            scene = primary = image_actions.expansion_source(primary, request.get("selection"))
-        elif selected:
-            from selection import read_selection, context_box, sampling_mask, composite
-            with Image.open(primary) as image:
-                bounds, mask = read_selection(request["selection"], image.size)
-                scene = image.convert("RGB")
-            crop = context_box(bounds, scene.size)
-            # Keep the full scene for compositing only. Sending it as another
-            # reference can make Magic Prompt recreate the scene inside the crop.
-            primary = scene.crop(crop)
-            width, height = canvas_size(*primary.size, "standard")
-        width, height = render_grid(width, height)
-        references = reference_plan(primary, request.get("extra_references", ()), (width, height),
-                                    compose=compose, expansion=expansion, upscale_factor=upscale_factor)
-        check_edit_tokens([size for _, size in references], budget, (width, height))
-        # Never introduce padding into an upscale. The output is resized back
-        # to the exact requested dimensions after sampling on the grid.
-        for i, (path, size) in enumerate(references, 1):
-            stretch = i == 1 and (bool(upscale_factor) or (not compose and (selected or base_size != size)))
-            images[f"image{i}"] = load_reference(path, size, stretch=stretch)
+    @contextmanager
+    def rendering(self):
+        import torch
 
-    def release():
+        with torch.inference_mode():
+            self.dit_name, _ = weight_names()
+            yield
+
+    def load_encoder(self):
+        self.encoder = self.state.pop("encoder", None) or load_encoder()
+
+    def writer(self):
+        import nodes
+
+        _, writer = nodes.LoraLoader().load_lora(None, self.encoder, MAGIC_PROMPT, 0, 1)
+        return writer
+
+    def writing(self, writer, on_tokens):
+        from comfy.text_encoders.token_stream import stream_generated_tokens
+
+        return stream_generated_tokens(on_tokens)
+
+    def magic_prompt(self, writer, prompt, seed, width, height, images):
+        from comfy_extras.nodes_ideogram4 import Ideogram46MagicPrompt
+
+        return Ideogram46MagicPrompt.execute(
+            clip=writer, prompt=prompt, seed=seed, width=width, height=height, images=images)[0]
+
+    def encode_prompt(self, prompt, references):
+        # Ideogram 4.6 drops the template's assistant turn itself when reference latents are attached.
+        import nodes
+
+        self.cond = nodes.CLIPTextEncode().encode(self.encoder, prompt)[0]
+        self.encoder = None
+        self.release()
+
+    def load_vae(self):
+        import nodes
+
+        self.vae = nodes.VAELoader().load_vae(VAE)[0]
+
+    def encode_references(self, images, mask=None):
+        from comfy_extras.nodes_edit_model import ReferenceLatent, ReferenceMultiLatent
+
+        if mask is not None:
+            # ReferenceMultiLatent would return a blank canvas.
+            for name, image in images.items():
+                reference = {"samples": self.vae.encode(image)}
+                self.cond = ReferenceLatent.execute(self.cond, reference)[0]
+                if name == "image1":
+                    grid = reference["samples"].shape[-2:]
+                    self.latent = dict(reference, noise_mask=mask(grid))
+        else:
+            refs = ReferenceMultiLatent.execute(
+                positive=self.cond, resolution={"resolution": "keep resolution"}, vae=self.vae, images=images)
+            self.cond, self.latent = refs[0], refs[2]
+
+    def expansion_canvas(self, scene, margins, size):
+        import image_actions
+
+        self.latent = image_actions.expansion_latent(scene, margins, size, self.vae)
+
+    def release(self):
+        import gc
+        import comfy.model_management as mm
+
         mm.unload_all_models()
         gc.collect()
         mm.soft_empty_cache()
 
-    with torch.inference_mode():
-        dit_name, _ = weight_names()
-        phase("load_encoder")
-        encoder = state.pop("encoder", None) or load_encoder()
-        prompt = request["prompt"]
-        structured = has_caption(prompt, bool(images))
-        if not structured:
-            if len(images) > 1 and not compose:
-                # The writer is told which picture is being changed. Measured: without this it rebuilt
-                # an edit from the second picture and lost what the first one had.
-                prompt = "Image 1 is the canvas. Additional references follow in their numbered order.\nCurrent request: " + prompt
-            # The length of the edit specification is unknown until EOS.
-            # Only the count is sent to the UI, never a percentage of the token limit.
-            # Text generation writes a brief and then a caption. Report their
-            # combined token count across the two calls.
-            previous = offset = 0
-            def token_progress(ids):
-                nonlocal previous, offset
-                if len(ids) < previous:
-                    offset += previous
-                previous = len(ids)
-                progress(offset + previous, 0)
+    def blank_canvas(self, width, height):
+        from comfy_extras.nodes_flux import EmptyFlux2LatentImage
 
-            # Ideogram's writer prepares every prompt. With pictures it writes edit
-            # instructions. From text alone, Low runs its caption pass and High runs both passes.
-            phase("load_adapter")
-            _, writer = nodes.LoraLoader().load_lora(None, encoder, MAGIC_PROMPT, 0, 1)
-            phase("prepare_instruction")
-            with stream_generated_tokens(token_progress):
-                if not images and request.get("creative_freedom", creative_freedom.DEFAULT) == "low":
-                    prompt = creative_freedom.single_pass(writer, prompt, width, height, request["seed"])
-                else:
-                    prompt = Ideogram46MagicPrompt.execute(
-                        clip=writer, prompt=prompt, seed=request["seed"], width=width, height=height, images=images)[0]
-            del writer
-            release()
-        phase("encode_instruction")
-        cond = nodes.CLIPTextEncode().encode(encoder, prompt)[0]
-        del encoder
-        release()
-        phase("load_vae")
-        vae = nodes.VAELoader().load_vae(VAE)[0]
-        if images:
-            phase("encode_reference")
-            if selected:
-                # Use the encoded crop for both conditioning and the unpainted
-                # sampler context. ReferenceMultiLatent returns a blank canvas.
-                for name, image in images.items():
-                    reference = {"samples": vae.encode(image)}
-                    cond = ReferenceLatent.execute(cond, reference)[0]
-                    if name == "image1":
-                        grid = reference["samples"].shape[-2:]
-                        latent = dict(reference, noise_mask=sampling_mask(crop, bounds, mask, grid))
-            else:
-                refs = ReferenceMultiLatent.execute(
-                    positive=cond, resolution={"resolution": "keep resolution"}, vae=vae, images=images)
-                cond, latent = refs[0], refs[2]
-            if expansion:
-                latent = image_actions.expansion_latent(scene, expansion, (width, height), vae)
-            release()
-        if not images or compose:
-            # ReferenceMultiLatent sizes its blank latent from the first reference.
-            latent = EmptyFlux2LatentImage.execute(width=width, height=height, batch_size=1)[0]
-        phase("load_diffusion")
-        sigmas = Ideogram4Scheduler.execute(steps=steps, width=width, height=height,
-                                            mu=1.25, std=2.25, alpha=0.25)[0]
-        if request.get("backend") == "mlx":
-            import mlx_sampler
-            sampled = mlx_sampler.sample(MODELS / "diffusion_models" / dit_name, cond, latent,
-                                         request["seed"], sigmas, phase, progress,
-                                         scratch=request.get("mlx_scratch"))
-        else:
-            model = nodes.UNETLoader().load_unet(dit_name, "default")[0]
-            if request.get("lora"):
-                from diffusion_lora import apply_adapter
-                path = available_loras().get(request["lora"])
-                if path is None:
-                    raise ValueError("The selected diffusion LoRA is unavailable.")
-                model = apply_adapter(model, path)
-            guider = BasicGuider.execute(model, cond)[0]
-            comfy.utils.set_progress_bar_enabled(False)
-            comfy.utils.set_progress_bar_global_hook(progress)
-            phase("sampling")
-            progress(0, steps)
-            sampled = SamplerCustomAdvanced.execute(
-                noise=RandomNoise.execute(noise_seed=request["seed"])[0], guider=guider,
-                sampler=KSamplerSelect.execute(sampler_name="euler")[0],
-                sigmas=sigmas, latent_image=latent)[0]
-            del model, guider
-        release()
-        phase("decode")
-        decoded = nodes.VAEDecode().decode(vae, sampled)[0]
-        if images:
-            phase("finish_image")
-        if images and not (selected or compose or expansion):
-            original = images["image1"] if base_size == (width, height) else load_reference(request["reference"], base_size)
-            decoded = Ideogram46Snapback.execute(decoded, original, change_threshold=15,
-                                                 blur=8, feather=60, shade_match=True)[0]
+        self.latent = EmptyFlux2LatentImage.execute(width=width, height=height, batch_size=1)[0]
+
+    def load_image_model(self, steps, width, height, lora, progress):
+        import nodes
+        import comfy.utils
+        import pipeline
+        from comfy_extras.nodes_custom_sampler import BasicGuider
+        from comfy_extras.nodes_ideogram4 import Ideogram4Scheduler
+
+        self.sigmas = Ideogram4Scheduler.execute(steps=steps, width=width, height=height, **pipeline.SCHEDULE)[0]
+        model = nodes.UNETLoader().load_unet(self.dit_name, "default")[0]
+        if lora:
+            from diffusion_lora import apply_adapter
+            model = apply_adapter(model, pipeline.lora_path(lora))
+        self.guider = BasicGuider.execute(model, self.cond)[0]
+        comfy.utils.set_progress_bar_enabled(False)
+        comfy.utils.set_progress_bar_global_hook(progress)
+
+    def sample(self, seed, steps, progress):
+        from comfy_extras.nodes_custom_sampler import KSamplerSelect, RandomNoise, SamplerCustomAdvanced
+
+        self.sampled = SamplerCustomAdvanced.execute(
+            noise=RandomNoise.execute(noise_seed=seed)[0], guider=self.guider,
+            sampler=KSamplerSelect.execute(sampler_name="euler")[0],
+            sigmas=self.sigmas, latent_image=self.latent)[0]
+        del self.guider
+        self.release()
+
+    def decode(self):
+        import nodes
+
+        return nodes.VAEDecode().decode(self.vae, self.sampled)[0]
+
+    def snapback(self, decoded, original):
+        import pipeline
+        from comfy_extras.nodes_ideogram4 import Ideogram46Snapback
+
+        return Ideogram46Snapback.execute(decoded, original, **pipeline.SNAPBACK)[0]
+
+    def to_image(self, decoded):
+        import numpy as np
+        from PIL import Image
+
         pixels = (decoded[0].float().clamp(0, 1).cpu().numpy() * 255).round().astype(np.uint8)
-        result = Image.fromarray(pixels)
-        if selected:
-            result = composite(scene, result, crop, bounds, mask)
-        elif expansion:
-            result = image_actions.finish_expansion(scene, result, expansion)
-        elif images and result.size != base_size:
-            result = result.resize(base_size, Image.Resampling.LANCZOS)
-        phase("save")
-        result.save(request["output"])
-        return json.loads(prompt)
+        return Image.fromarray(pixels)
+
+
+class ComfyWorker:
+    """The worker loop's hooks on ComfyUI, for pipeline.serve. The chat model stays loaded between turns."""
+
+    def __init__(self):
+        self.state = {}
+        self.budget = None
+        self.configured = False
+
+    def forget_thinking(self):
+        self.state.pop("thinking", None)
+
+    def upscale(self, request, phase, progress):
+        import image_actions
+
+        return image_actions.upscale(request, phase, progress)
+
+    def start(self):
+        if not self.configured:
+            self.budget = configure()
+            self.configured = True
+
+    def job(self):
+        return nullcontext()
+
+    def render(self, request, phase, progress):
+        return render(request, self.budget, self.state, phase, progress)
+
+    def between_jobs(self):
+        import gc
+        import comfy.model_management as mm
+        import comfy.utils
+
+        comfy.utils.set_progress_bar_global_hook(None)
+        mm.unload_all_models()
+        gc.collect()
+        mm.soft_empty_cache()
+
+    def chatting(self):
+        import torch
+
+        return torch.inference_mode()
+
+    def chat_model(self, phase):
+        if "encoder" not in self.state:
+            phase("load_encoder")
+            self.state["encoder"] = load_encoder()
+        return self.state["encoder"]
+
+    def thinking(self):
+        import thinking
+
+        if "thinking" not in self.state:
+            import comfy.model_management as mm
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            self.state["thinking"] = thinking.load()
+        return self.state["thinking"]
+
+    def explain(self, exc):
+        return exc
 
 
 def infer(output):
-    def send(*event):
-        print(json.dumps(event), file=output, flush=True)
+    import pipeline
 
-    def phase(key):
-        send("phase", key)
-
-    def progress(step, total, *unused, **kwargs):
-        send("progress", int(step), int(total))
-
-    state = {}
-    configured = False
-    try:
-        for line in sys.stdin:
-            request = json.loads(line)
-            if request.get("operation") != "talk" or request.get("effort") != "thinking":
-                state.pop("thinking", None)
-            if request.get("operation") == "upscale":
-                import image_actions
-                send("result", image_actions.upscale(request, phase, progress))
-                break
-            if not configured:
-                budget = configure()
-                configured = True
-            if request.get("operation") != "talk":
-                result = render(request, budget, state, phase, progress)
-                if not request.get("keep_alive"):
-                    send("result", result)
-                    break
-                import gc
-                import comfy.model_management as mm
-                import comfy.utils
-                comfy.utils.set_progress_bar_global_hook(None)
-                mm.unload_all_models()
-                gc.collect()
-                mm.soft_empty_cache()
-                send("result", result)
-                continue
-            import torch
-            from conversation import decoder, respond
-            with torch.inference_mode():
-                if "encoder" not in state:
-                    phase("load_encoder")
-                    state["encoder"] = load_encoder()
-
-                def deliberate(*args, **kwargs):
-                    import thinking
-                    if "thinking" not in state:
-                        import comfy.model_management as mm
-                        mm.unload_all_models()
-                        mm.soft_empty_cache()
-                        state["thinking"] = thinking.load()
-                    writer = decoder(state["thinking"], request["seed"], deliberate=True,
-                                     heartbeat=lambda count: progress(count, 0))
-                    return writer(*args, **kwargs)
-
-                result = respond(state["encoder"], request, phase, lambda text: send("text", text),
-                                 writer=deliberate if request.get("effort") == "thinking" else None)
-                send("result", result)
-    except Exception as exc:
-        send("error", failure_code(exc), str(exc) or type(exc).__name__)
-        traceback.print_exc()
+    pipeline.serve(ComfyWorker(), output)
 
 
 def main():

@@ -7,6 +7,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from mlx_runtime import supported
 from render_process import CORE
 from verify_weights import weight_ready
 
@@ -27,6 +28,9 @@ THINKING = (
     Artifact("model-00002-of-00002.safetensors", 406693049,
              "e750560285708db8a2f8edd2c171a63e3bb4328ec9ede883aaf2c8cc339fbe10"),
 )
+# The Apple Silicon worker loads the checkpoint with mlx-vlm, which reads the layer sizes and the Q4
+# format from the repository's configuration. ComfyUI supplies its own, so only the MLX runtime downloads it.
+MAC_CONFIG = Artifact("config.json", 7140, "cb750ae5688f3df07b110381d3dd54a7f2bfa9ec5175ae11e41305b516f3059a")
 DIRECTORY = CORE / "models" / "chatdiffusion" / "thinking"
 
 
@@ -182,4 +186,4 @@ class ModelManager:
                     dst.write(chunk)
 
 
-thinking = ModelManager()
+thinking = ModelManager(files=THINKING + ((MAC_CONFIG,) if supported() else ()))

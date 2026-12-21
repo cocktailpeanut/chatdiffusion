@@ -1,19 +1,68 @@
 import assert from "node:assert/strict";
-import {test} from "node:test";
+import os from "node:os";
+import {readFileSync} from "node:fs";
+import {mock, test} from "node:test";
 import launcher from "../../pinokio.js";
 import install from "../../install.js";
 import start from "../../start.js";
-import mlx from "../../install-mlx.js";
 
-test("the MLX installer is optional and isolated on Apple Silicon", async () => {
-  for (const [platform, arch] of [["darwin", "arm64"], ["darwin", "x64"], ["win32", "arm64"]]) {
-    const menu = await launcher.menu({platform, arch}, {exists: () => true, running: () => false});
-    assert.equal(menu.some(item => item.href === "install-mlx.js"), platform === "darwin" && arch === "arm64");
-    assert.equal(menu.find(item => item.default).href, "start.js");
+// Evaluates a step's {{...}} template the way Pinokio does, for one machine.
+function evaluate(template, {platform, arch, gpu = "apple", release = "25.0.0", files = []}) {
+  const scope = {platform, arch, gpu, os: {release: () => release}, exists: path => files.includes(path)};
+  return template.replace(/{{(.*?)}}/g, (_, code) => Function(...Object.keys(scope), "return (" + code + ")")(...Object.values(scope)));
+}
+const runs = (step, machine) => step.when === undefined || evaluate(step.when, machine) === "true";
+
+test("Apple Silicon with macOS 14 or newer installs MLX in place of the BF16 Qwen; other systems install as before", () => {
+  const qwen = install.run.find(step => step.params.uri?.includes("qwen3vl_8b_bf16.safetensors"));
+  const mlxSteps = install.run.filter(step => step.params.venv === "mlx-env" || step.params.path?.startsWith("edit-runtime/mlx-models")
+    || step.params.message?.includes?.("mlx-env"));
+  const verify = install.run.filter(step => step.params.message?.includes?.("verify_weights.py"));
+  assert.ok(qwen);
+  assert.equal(mlxSteps.length, 4);
+  assert.equal(mlxSteps.at(-1).params.message, "python ../backend/verify_mlx.py");
+  assert.equal(install.run.slice(-4).join(), mlxSteps.join());
+  for (const [machine, profile] of [
+    [{platform: "darwin", arch: "arm64", release: "23.0.0"}, "mlx"],
+    [{platform: "darwin", arch: "arm64", release: "27.2.0"}, "mlx"],
+    [{platform: "darwin", arch: "arm64", release: "22.6.0"}, "bf16"],
+    [{platform: "darwin", arch: "x64", release: "23.0.0"}, "bf16"],
+    [{platform: "linux", arch: "x64"}, "bf16"],
+    [{platform: "win32", arch: "x64", gpu: "nvidia"}, "nvidia"],
+    [{platform: "linux", arch: "arm64", release: "6.8.0"}, "bf16"],
+  ]) {
+    const label = JSON.stringify(machine);
+    assert.equal(runs(qwen, machine), profile === "bf16", label);
+    assert.ok(mlxSteps.every(step => runs(step, machine) === (profile === "mlx")), label);
+    for (const step of verify) assert.match(evaluate(step.params.message, machine), new RegExp("verify_weights\\.py " + profile + "( --prepare)?$"), label);
   }
-  assert.equal((await defaultItem({active: "install-mlx.js"})).href, "install-mlx.js");
-  assert.equal(mlx.run.at(-1).params.venv, "mlx-env");
-  assert.ok(mlx.run.every(step => step.when.includes("darwin") && step.when.includes("arm64")));
+  // The next Install skips the environment and the Qwen download once they exist.
+  const {chat} = JSON.parse(readFileSync(new URL("../../backend/mlx_models.json", import.meta.url)));
+  const done = {platform: "darwin", arch: "arm64", files: ["edit-runtime/mlx-env/bin/python",
+    ...Object.keys(chat.files).map(name => "edit-runtime/mlx-models/" + chat.folder + "/" + name)]};
+  assert.ok(!runs(mlxSteps[0], done) && !runs(mlxSteps[2], done));
+  assert.ok(runs(mlxSteps[2], {...done, files: done.files.slice(0, -1)}));
+});
+
+test("the menu asks for Install until the runtime this machine uses is ready", async (t) => {
+  const release = mock.method(os, "release", () => "23.0.0");
+  t.after(() => release.mock.restore());
+  for (const [arch, version, missing, expected] of [
+    ["arm64", "23.0.0", "qwen3vl_8b_bf16.safetensors", "start.js"],
+    ["arm64", "23.0.0", ".chatdiffusion-verified", "install.js"],
+    ["arm64", "23.0.0", "model-00002-of-00002.safetensors", "install.js"],
+    ["arm64", "22.6.0", "qwen3vl_8b_bf16.safetensors", "install.js"],
+    ["arm64", "22.6.0", ".chatdiffusion-verified", "start.js"],
+    ["x64", "23.0.0", "qwen3vl_8b_bf16.safetensors", "install.js"],
+    ["x64", "23.0.0", ".chatdiffusion-verified", "start.js"],
+  ]) {
+    release.mock.mockImplementation(() => version);
+    // Macs never download the NVIDIA (yebisu) weights.
+    const exists = path => !path.endsWith(missing) && !path.includes("yebisu")
+    const menu = await launcher.menu({platform: "darwin", arch}, {exists, running: () => false});
+    assert.equal(menu.find(item => item.default).href, expected, [arch, version, missing].join(" "));
+    assert.ok(!menu.some(item => item.href === "install-mlx.js"));
+  }
 });
 
 async function defaultItem({platform = "win32", missing = "", active, url} = {}) {
@@ -54,7 +103,8 @@ test("running scripts retain the default menu while files change", async () => {
 
 test("installation checks each end of the model download sequence without deleting legacy files", () => {
   assert.equal(install.requires.bundle, "ai");
-  const downloads = install.run.filter(step => ["fs.download", "hf.download"].includes(step.method));
+  const downloads = install.run.filter(step => ["fs.download", "hf.download"].includes(step.method)
+    && !step.params.path?.startsWith("edit-runtime/mlx-models"));
   assert.ok(downloads.length);
   const before = install.run[install.run.indexOf(downloads[0]) - 1];
   const after = install.run[install.run.indexOf(downloads.at(-1)) + 1];

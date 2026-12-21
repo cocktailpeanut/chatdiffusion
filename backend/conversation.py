@@ -195,8 +195,11 @@ def read_images(directory, names):
 
 
 def decoder(clip, seed, *, deliberate=False, heartbeat=None):
-    from comfy.text_encoders.token_stream import stream_generated_tokens
     from thinking import answer_ids
+    # The MLX model reports its own tokens. ComfyUI reports them through a shared hook.
+    stream_generated_tokens = getattr(clip, "stream_generated_tokens", None)
+    if stream_generated_tokens is None:
+        from comfy.text_encoders.token_stream import stream_generated_tokens
 
     def ask(system, message, *, history=(), images=(), limit=256, stream=None, on_tokens=None, labels=None):
         def turn(role, text):

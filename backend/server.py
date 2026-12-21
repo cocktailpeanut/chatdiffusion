@@ -344,6 +344,8 @@ def retry_render(body, *, editing=False):
 def prepare_turn(job, session, on_phase):
     """Complete a text reply or bind the render settings to this same job."""
     request = conversation.context(OUTPUT_DIR, job)
+    # The same runtime answers the turn and renders it.
+    request["backend"] = engine46.runtime()
     # The history records only new uploads. A direct edit can also reference existing results.
     if job.get("reference_images"):
         request["attachments"] = job["reference_images"]
@@ -407,7 +409,7 @@ def render_job(job, session, on_progress, on_phase):
     if job.get("resolved"):
         if job["lora"] and job["lora"] not in engine46.available_loras():
             raise ValueError("The saved LoRA is unavailable. Restore it or start a new edit.")
-        if job.get("renderer") == "mlx" and not engine46.mlx_available():
+        if job.get("renderer") == "mlx" and engine46.runtime() != "mlx":
             raise ValueError("The saved MLX renderer is unavailable. Restore it or start a new edit.")
         if job.get("effort") == "thinking" and not job.get("thinking_reserved"):
             optional_models.thinking.acquire()
@@ -455,9 +457,8 @@ def render_job(job, session, on_progress, on_phase):
     level = job.get("effort", effort.DEFAULT)
     steps = effort.steps(level, lora=job["lora"], selection=job["selection"],
                          expansion=job.get("expansion"))
-    # Adapter injection and masked sampling rely on the full Comfy pipeline.
-    renderer = ("comfy" if job["lora"] or job["selection"] is not None or job.get("expansion")
-                else job.get("renderer", "comfy"))
+    # A saved job renders on this installation's runtime.
+    renderer = engine46.runtime()
     update_job(job, steps=steps, renderer=renderer, dispatch="render")
     effective = engine46.generate(
         steps=steps, effort=level, backend=renderer,
@@ -684,12 +685,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(409, {"error": str(exc)})
             return
         level = body.get("effort", effort.DEFAULT)
-        renderer = body.get("renderer", "comfy")
+        # The platform sets the runtime: MLX on Apple Silicon with macOS 14 or newer, ComfyUI elsewhere.
+        renderer = body.get("renderer", engine46.runtime())
         if level not in effort.LEVELS or renderer not in ("comfy", "mlx"):
             self.send_json(400, {"error": "Invalid effort or renderer."})
             return
-        if renderer == "mlx" and not engine46.mlx_available():
-            self.send_json(400, {"error": "MLX is unavailable. Select the standard renderer."})
+        if renderer != engine46.runtime():
+            self.send_json(400, {"error": "MLX is unavailable. Select the standard renderer." if renderer == "mlx"
+                                 else "This Mac renders with MLX. The standard renderer is not installed."})
             return
         if self.path == "/stop":
             self.send_json(200, {"stopped": stop_job(body.get("job"))})

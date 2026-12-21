@@ -758,12 +758,6 @@
           <section id="effortSettings" hidden>
             <div class="layout-tools"><strong>Response effort</strong><button id="manageModel" aria-haspopup="dialog">Manage Thinking</button></div>
             <span class="helper">Fast favors short replies and 6-step previews. Auto uses 12 steps. Thinking spends more time on discussion and planning.</span>
-            <label id="rendererSetting" hidden>Renderer
-              <select id="renderer" autocomplete="off">
-                <option value="comfy">Standard</option>
-                <option value="mlx">MLX (experimental)</option>
-              </select>
-            </label>
           </section>
           <section id="freedomSettings">
             <label>Creative freedom
@@ -2549,6 +2543,7 @@ function appendJobStatus(content, item) {
     const messages = {
       out_of_memory: "There was not enough memory. Try a smaller canvas or fewer references.",
       memory_budget: "This image exceeds the memory budget. Try a smaller canvas or fewer references.",
+      memory_pressure: "Your Mac is low on memory. Quit apps you are not using, then retry.",
       reference_limit: "The reference images exceed the model’s limit. Try a smaller canvas or fewer references.",
       worker_timeout: "The local model took too long to respond.",
       worker_exit: "The local model stopped unexpectedly.",

@@ -1,0 +1,12 @@
+{
+  "chat": {
+    "repo": "mlx-community/Qwen3-VL-8B-Instruct-8bit",
+    "revision": "a0093b9b5fda6f76ddd4a462c6830ae7c4fe47ec",
+    "folder": "qwen3vl-8b-instruct-8bit",
+    "files": {
+      "model-00001-of-00002.safetensors": "84d99a5a1afab274a4b1edb6aa5772e3600a6956bbcb615aaef7751c20a87af9",
+      "model-00002-of-00002.safetensors": "9ca3dc0e5a27e29b3b481d9a778552e383af77cdb958f176055e5c155a9bd2ec",
+      "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    }
+  }
+}

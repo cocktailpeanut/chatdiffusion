@@ -1,4 +1,6 @@
+const os = require("os")
 const weights = require("./backend/weights.json")
+const mlxModels = require("./backend/mlx_models.json")
 
 module.exports = {
   version: "7.0",
@@ -11,24 +13,30 @@ module.exports = {
       return info.exists("edit-runtime/ComfyUI/models/" + folder + "/" + name)
     }
     const python = kernel.platform === "win32" ? "Scripts/python.exe" : "bin/python"
+    // Apple Silicon with macOS 14 or newer runs on MLX with its own 8-bit Qwen, as install.js sets up.
+    const mlx = kernel.platform === "darwin" && (kernel.arch || process.arch) === "arm64" &&
+      Number(os.release().split(".")[0]) >= 23
+    const mlxReady = info.exists("edit-runtime/mlx-env/bin/python") &&
+      info.exists("edit-runtime/mlx-env/.chatdiffusion-verified") &&
+      Object.values(mlxModels).every(model => Object.keys(model.files).every(name =>
+        info.exists("edit-runtime/mlx-models/" + model.folder + "/" + name)))
     const installed = info.exists("edit-runtime/env/pyvenv.cfg") &&
       info.exists("edit-runtime/env/" + python) &&
       info.exists("edit-runtime/ComfyUI/comfy_extras/nodes_ideogram4.py") &&
       ready("vae") && ready("magic_prompt") && ready("swinir_2x") && ready("swinir_4x") &&
-      ((ready("nvidia_dit") && ready("nvidia_encoder")) || (ready("bf16_dit") && ready("bf16_encoder")))
+      ((ready("nvidia_dit") && ready("nvidia_encoder")) || (ready("bf16_dit") && (mlx ? mlxReady : ready("bf16_encoder"))))
     let running = {
       install: info.running("install.js"),
-      mlx: info.running("install-mlx.js"),
       start: info.running("start.js"),
       update: info.running("update.js"),
       reset: info.running("reset.js")
     }
-    if (running.install || running.mlx) {
+    if (running.install) {
       return [{
         default: true,
         icon: "fa-solid fa-plug",
-        text: running.mlx ? "Installing MLX" : "Installing",
-        href: running.mlx ? "install-mlx.js" : "install.js",
+        text: "Installing",
+        href: "install.js",
       }]
     } else if (installed || running.start || running.update || running.reset) {
       if (running.start) {
@@ -67,7 +75,7 @@ module.exports = {
           href: "reset.js",
         }]
       } else {
-        const menu = [{
+        return [{
           default: true,
           icon: "fa-solid fa-power-off",
           text: "Start",
@@ -85,14 +93,6 @@ module.exports = {
           text: "Reset",
           href: "reset.js",
         }]
-        if (kernel.platform === "darwin" && (kernel.arch || process.arch) === "arm64" && ready("bf16_dit")) {
-          menu.push({
-            icon: "fa-solid fa-microchip",
-            text: "Install MLX (experimental)",
-            href: "install-mlx.js",
-          })
-        }
-        return menu
       }
     } else {
       return [{

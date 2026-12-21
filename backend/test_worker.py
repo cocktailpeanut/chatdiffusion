@@ -47,17 +47,6 @@ def respond(encoder, req, phase, stream, *, writer=None):
     return {"turns": len(encoder)}
 
 def render(req, budget, state, phase, progress):
-    if req.get("backend") == "mlx":
-        import subprocess
-        from pathlib import Path
-        scratch = Path(req["mlx_scratch"])
-        (scratch / "inputs.npz").write_bytes(b"test")
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
-        phase(str(scratch))
-        progress(child.pid, 0)
-        if req.get("crash"):
-            os._exit(23)
-        child.wait()
     phase("render")
     progress(1, 2)
     if req.get("crash"):
@@ -69,6 +58,20 @@ engine46.render = render
 engine46.main()
 """
 
+# The Apple Silicon worker: anything it starts must stop with it.
+MAC_STUB = r"""
+import json, os, subprocess, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    # Like mac_engine.main, keep the protocol pipe private to the worker.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdout=subprocess.DEVNULL)
+    print(json.dumps(["phase", "mac"]), flush=True)
+    print(json.dumps(["progress", child.pid, 0]), flush=True)
+    if req.get("crash"):
+        os._exit(23)
+    child.wait()
+"""
+
 
 class WorkerTests(unittest.TestCase):
     def setUp(self):
@@ -77,7 +80,10 @@ class WorkerTests(unittest.TestCase):
         script = Path(root.name) / "worker.py"
         backend = str(Path(__file__).resolve().parent)
         script.write_text(f"import sys\nsys.path.insert(0, {backend!r})\n" + WORKER_STUB, encoding="utf-8")
-        self.enterContext(patch.multiple(render_process, WORKER=script, PYTHON=sys.executable))
+        mac = Path(root.name) / "mac.py"
+        mac.write_text(MAC_STUB, encoding="utf-8")
+        self.enterContext(patch.multiple(render_process, WORKER=script, PYTHON=sys.executable,
+                                         MAC_WORKER=mac, MAC_PYTHON=sys.executable))
         self.diagnostics = self.enterContext(tempfile.TemporaryFile())
         self.enterContext(patch.object(subprocess, "Popen", partial(subprocess.Popen, stderr=self.diagnostics)))
         self.session = render_process.InferenceSession(timeout=15)
@@ -112,17 +118,21 @@ class WorkerTests(unittest.TestCase):
         self.session.timeout = 15
         self.assertEqual(self.talk(), {"turns": 1})
 
-    @unittest.skipUnless(sys.platform == "darwin", "MLX uses a private process group on macOS")
-    def test_worker_failure_stops_sampler_and_removes_inputs(self):
+    @unittest.skipUnless(sys.platform == "darwin", "The Apple Silicon worker has a private process group on macOS")
+    def test_mac_worker_failure_stops_everything_it_started(self):
         self.talk()
+        standard = self.session.proc
         for crash, code in [(False, "worker_timeout"), (True, "worker_exit")]:
             with self.subTest(code=code):
                 self.session.timeout = 1
                 phase, progress = Mock(), Mock()
                 with self.assertRaises(InferenceError) as caught:
-                    self.session.request(dict(backend="mlx", crash=crash), on_phase=phase, on_progress=progress)
+                    self.session.request(dict(operation="talk", backend="mlx", crash=crash),
+                                         on_phase=phase, on_progress=progress)
                 self.assertEqual(caught.exception.code, code)
-                self.assertFalse(Path(phase.call_args.args[0]).exists())
+                # The request went to the Apple Silicon worker, which replaced the standard one.
+                phase.assert_called_once_with("mac")
+                self.assertIsNotNone(standard.poll())
                 child = progress.call_args.args[0]
                 for _ in range(50):
                     try:

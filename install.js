@@ -1,17 +1,23 @@
 const weights = require("./backend/weights.json")
+const mlxModels = require("./backend/mlx_models.json")
 const modelDir = "edit-runtime/ComfyUI/models"
+// Apple Silicon with macOS 14 or newer (Darwin 23), where the pinned MLX is published, runs chat and
+// rendering on MLX. It reads ComfyUI's BF16 image model with an 8-bit MLX Qwen instead of the BF16 Qwen.
+// ComfyUI stays installed there for its model files and natural upscaling. Keep in step with mlx_runtime.py.
+const mlx = "(platform === 'darwin' && arch === 'arm64' && Number(os.release().split('.')[0]) >= 23)"
 
 // Move invalid managed downloads out of the way before Pinokio checks exists().
 const verify = (options = "") => ({
   method: "shell.run",
   params: {
     path: "edit-runtime", venv: "env",
-    message: "python ../backend/verify_weights.py {{gpu === 'nvidia' ? 'nvidia' : 'bf16'}}" + options
+    message: "python ../backend/verify_weights.py {{gpu === 'nvidia' ? 'nvidia' : " + mlx + " ? 'mlx' : 'bf16'}}" + options
   }
 })
 
 const downloads = Object.entries(weights).map(([key, file]) => {
   const hardware = key.startsWith("nvidia_") ? "gpu === 'nvidia' && " :
+    key === "bf16_encoder" ? "gpu !== 'nvidia' && !" + mlx + " && " :
     key.startsWith("bf16_") ? "gpu !== 'nvidia' && " : ""
   const when = "{{" + hardware + "!exists('" + modelDir + "/" + file.folder + "/" + file.name + "')}}"
   if (file.gated) {
@@ -30,6 +36,27 @@ const downloads = Object.entries(weights).map(([key, file]) => {
     }
   }
 })
+
+// MLX, mflux and mlx-vlm in their own environment, and the pinned 8-bit MLX Qwen.
+const mlxRuntime = [{
+  when: "{{" + mlx + " && !exists('edit-runtime/mlx-env/bin/python')}}",
+  method: "shell.run",
+  params: { path: "edit-runtime", message: "uv venv --python 3.12 --allow-existing mlx-env" }
+}, {
+  when: "{{" + mlx + "}}",
+  method: "shell.run",
+  params: { path: "edit-runtime", venv: "mlx-env", message: "uv pip install --python mlx-env -r ../backend/requirements-mlx.txt" }
+}, ...Object.values(mlxModels).map(model => ({
+  when: "{{" + mlx + " && !(" + Object.keys(model.files).map(name =>
+    "exists('edit-runtime/mlx-models/" + model.folder + "/" + name + "')").join(" && ") + ")}}",
+  method: "hf.download",
+  params: { path: "edit-runtime/mlx-models", _: [model.repo], revision: model.revision, "local-dir": model.folder }
+})), {
+  // Checks the pinned files and samples a tiny model, then enables the runtime.
+  when: "{{" + mlx + "}}",
+  method: "shell.run",
+  params: { path: "edit-runtime", venv: "mlx-env", message: "python ../backend/verify_mlx.py" }
+}]
 
 module.exports = {
   requires: { bundle: "ai" },
@@ -61,5 +88,5 @@ module.exports = {
       path: "edit-runtime", venv: "env",
       message: "uv pip install --python env -r ComfyUI/requirements.txt transformers==5.27.0"
     }
-  }, verify(" --prepare"), ...downloads, verify()]
+  }, verify(" --prepare"), ...downloads, verify(), ...mlxRuntime]
 }

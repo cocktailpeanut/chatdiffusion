@@ -11,9 +11,11 @@ LEVELS = ("low", "high")
 DEFAULT = "low"
 
 
-def single_pass(writer, prompt, width, height, seed):
-    """Use the installed Magic Prompt caption pass with the resolved prompt as its brief."""
-    from comfy_extras import nodes_ideogram4 as ig
+def single_pass(writer, prompt, width, height, seed, ig=None):
+    """Use the installed Magic Prompt caption pass with the resolved prompt as its brief.
+    ig supplies the system prompt and helpers: ComfyUI's Ideogram module, or the MLX writer's."""
+    if ig is None:
+        from comfy_extras import nodes_ideogram4 as ig
 
     ratio = ig.magic_prompt_aspect_ratio(width, height)
     tokens = writer.tokenize(f"Aspect ratio: {ratio}\nPrompt: {prompt}", images=[],

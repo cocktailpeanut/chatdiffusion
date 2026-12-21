@@ -6,13 +6,16 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 import effort
 import engine46
-import mlx_sampler
+import mlx_image
+import pipeline
+import mlx_runtime
 import optional_models as models
 import thinking
 import verify_mlx
@@ -110,28 +113,45 @@ class DownloadTests(unittest.TestCase):
 
 
 class EffortTests(unittest.TestCase):
-    def test_mlx_is_only_available_after_a_successful_check_with_current_dependencies(self):
+    def test_only_apple_silicon_downloads_the_thinking_configuration(self):
+        # The MLX worker reads it; ComfyUI brings its own Qwen3-VL configuration.
+        extra = (models.MAC_CONFIG,) if models.supported() else ()
+        self.assertEqual(models.thinking.files, models.THINKING + extra)
+        self.assertTrue(all(spec.name.endswith(".safetensors") for spec in models.THINKING))
+
+    def test_mlx_runs_on_apple_silicon_with_macos_14_after_a_successful_check(self):
         env = Path(self.enterContext(tempfile.TemporaryDirectory()))
         python = env / "bin/python"
         receipt = env / ".chatdiffusion-verified"
         packages = env / "lib/python3.12/site-packages"
-        transformer = packages / "mflux/models/ideogram4_6/transformer.py"
-        for file in (python, transformer, packages / "mlx/core.test.so"):
+        transformer = packages / "mflux/models/ideogram4_6/model/ideogram4_6_transformer/transformer.py"
+        node = env / "ComfyUI/comfy_extras/nodes_ideogram4.py"
+        for file in (python, transformer, packages / "mlx/core.test.so", packages / "mlx_vlm/models/qwen3_vl/__init__.py", node):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.touch()
-        self.enterContext(patch.multiple(mlx_sampler, MLX_PYTHON=python, VERIFIED=receipt))
+        self.enterContext(patch.multiple(mlx_runtime, MLX_PYTHON=python, VERIFIED=receipt))
+        files = self.enterContext(patch.object(mlx_runtime, "models_ready", return_value=True))
         self.enterContext(patch.object(verify_mlx, "VERIFIED", receipt))
-        check = self.enterContext(patch.object(verify_mlx, "verify"))
-        self.enterContext(patch.object(engine46.platform, "machine", return_value="arm64"))
-        self.enterContext(patch.multiple(engine46.sys, platform="darwin", prefix=str(env)))
-        self.enterContext(patch.object(engine46, "weight_names", return_value=(engine46.WEIGHTS["bf16_dit"]["name"], "")))
-        ready = self.enterContext(patch.object(engine46, "available", return_value=True))
+        self.enterContext(patch.object(verify_mlx, "check_models"))
+        check = self.enterContext(patch.object(verify_mlx, "check_sampling"))
+        self.enterContext(patch.multiple(engine46, PYTHON=python, CORE=env / "ComfyUI"))
+        weights = self.enterContext(patch.object(engine46, "weight_ready", return_value=True))
+        machine = self.enterContext(patch.object(mlx_runtime.platform, "machine", return_value="arm64"))
+        self.enterContext(patch.multiple(mlx_runtime.sys, platform="darwin", prefix=str(env)))
+        darwin = self.enterContext(patch.object(mlx_runtime.os, "uname", return_value=SimpleNamespace(release="23.0.0")))
+        self.assertEqual(engine46.runtime(), "mlx")
         self.assertFalse(engine46.mlx_available())
         verify_mlx.main()
-        self.assertTrue(engine46.mlx_available())
-        ready.return_value = False
+        self.assertTrue(engine46.mlx_available() and engine46.available())
+        # The BF16 image model, the autoencoder and the Magic Prompt LoRA come from ComfyUI's folder.
+        self.assertEqual({path.name for (path,), _ in weights.call_args_list},
+                         {engine46.WEIGHTS[key]["name"] for key in ("bf16_dit", "vae", "magic_prompt")})
+        weights.return_value = False
         self.assertFalse(engine46.mlx_available())
-        ready.return_value = True
+        weights.return_value = True
+        files.return_value = False
+        self.assertFalse(engine46.mlx_available())
+        files.return_value = True
         receipt.write_text("outdated dependencies")
         self.assertFalse(engine46.mlx_available())
         verify_mlx.main()
@@ -139,6 +159,16 @@ class EffortTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Metal failed"):
             verify_mlx.main()
         self.assertFalse(engine46.mlx_available())
+        # macOS 13, Intel Macs and other systems keep the ComfyUI runtime. Only macOS is asked for its version.
+        darwin.return_value = SimpleNamespace(release="22.6.0")
+        self.assertEqual(engine46.runtime(), "comfy")
+        darwin.return_value = SimpleNamespace(release="23.0.0")
+        machine.return_value = "x86_64"
+        self.assertEqual(engine46.runtime(), "comfy")
+        darwin.side_effect = AttributeError("os.uname is not available")
+        for system in ("win32", "linux"):
+            with patch.object(mlx_runtime.sys, "platform", system):
+                self.assertEqual(engine46.runtime(), "comfy")
 
     def test_step_policy(self):
         self.assertEqual([effort.steps(level) for level in effort.LEVELS], [6, 12, 12])
@@ -151,16 +181,30 @@ class EffortTests(unittest.TestCase):
         self.assertEqual(thinking.answer_ids([1, 2, thinking.END_THINK, 3]), [3])
 
     def test_apple_sampler_geometry_and_projections(self):
-        text = np.zeros((1, 3, 8), np.float32)
         ref = np.arange(128*2*4).reshape(1, 128, 2, 4)
-        packed = mlx_sampler.pack_inputs(text, [ref, ref], ref, 65536)
-        np.testing.assert_array_equal(mlx_sampler.unpack_output(packed["noise"], 2, 4), ref)
-        self.assertEqual(packed["refs"].shape, (1, 4, 512))
-        self.assertEqual(packed["positions"][0, [3, 5, 7, 14]].tolist(),
-                         [[3, 3, 3], [6, 6, 6], [65536]*3, [65536, 65537, 65539]])
-        self.assertEqual(mlx_sampler.pack_inputs(text, [], ref, 65536)["refs"].shape, (1, 0, 512))
+        np.testing.assert_array_equal(mlx_image.from_tokens(mlx_image.to_tokens(ref), 2, 4), ref)
+        # A token holds one 2×2 cell of the 32-channel latent, channels fastest.
+        self.assertEqual(mlx_image.to_tokens(ref)[0, 0, :3].tolist(), [0, 32, 64])
+        refs, positions = mlx_image.reference_tokens([ref, ref], 3)
+        self.assertEqual(refs.shape, (1, 4, 512))
+        self.assertEqual(positions.tolist(), [[3, 3, 3], [3, 3, 4], [6, 6, 6], [6, 6, 7]])
+        self.assertEqual(mlx_image.reference_tokens([], 3)[0].shape, (1, 0, 512))
+        self.assertEqual(mlx_image.grid_positions(2, 4, 65536)[[0, 7]].tolist(), [[65536]*3, [65536, 65537, 65539]])
         values = np.arange(6)
-        adapted = dict(mlx_sampler.transformer_weights({"layers.0.attention.qkv.weight": values,
-                                                        "layers.0.attention.o.weight": values}))
+        adapted = dict(mlx_image.transformer_weights({"model.diffusion_model.layers.0.attention.qkv.weight": values,
+                                                      "layers.0.attention.o.weight": values}))
         self.assertEqual(adapted["layers.0.attention.to_k.weight"].tolist(), [2, 3])
+        # ComfyUI's ideogram4_sigmas for the same requests.
+        np.testing.assert_array_equal(mlx_image.sigmas(6, 512, 512, **pipeline.SCHEDULE), np.float32(
+            [0.9998766183853149, 0.9685285687446594, 0.9019548296928406, 0.7772998809814453,
+             0.5697579383850098, 0.2835949957370758, 0.0]))
+        np.testing.assert_array_equal(mlx_image.sigmas(4, 1536, 1024, **pipeline.SCHEDULE), np.float32(
+            [0.9998766183853149, 0.9614149928092957, 0.8452655076980591, 0.5449627041816711, 0.0]))
+        # Noise for a seed is torch's on every platform.
+        self.assertEqual(mlx_image.noise((2,), 0).tolist(), [np.float32(1.5409960746765137), np.float32(-0.293428897857666)])
+        # A brush mask reaches the latent grid by bilinear resampling.
+        np.testing.assert_allclose(mlx_image.mask_to_grid(np.kron(np.eye(2), np.ones((4, 4)))[None], 2, 2), np.eye(2))
+        # LoRA layers are named the way ComfyUI's loader mounts the checkpoint, with or without a prefix.
+        for key in ("layers.0.attention.o.weight", "model.diffusion_model.layers.0.attention.o.weight"):
+            self.assertEqual(mlx_image.comfy_names([key]), {"diffusion_model.layers.0.attention.o.weight": key})
         self.assertIs(adapted["layers.0.attention.to_out.0.weight"], values)

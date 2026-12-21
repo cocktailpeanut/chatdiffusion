@@ -75,14 +75,23 @@ class WeightChecks(unittest.TestCase):
             self.assertFalse(checks.weight_ready(self.up, digest))
             self.assertEqual(read.call_count, 2)
 
+    def test_mlx_profile_skips_only_the_bf16_qwen(self):
+        keys = list(engine46.WEIGHTS)
+        shared = [k for k in keys if not k.startswith(("nvidia_", "bf16_"))]
+        self.assertEqual([k for k in keys if checks.wanted(k, "nvidia")], ["nvidia_dit", "nvidia_encoder", *shared])
+        self.assertEqual([k for k in keys if checks.wanted(k, "bf16")], ["bf16_dit", "bf16_encoder", *shared])
+        self.assertEqual([k for k in keys if checks.wanted(k, "mlx")], ["bf16_dit", *shared])
+
     def test_engine_does_not_advertise_truncated_files(self):
         core = self.models
         node = core / "comfy_extras/nodes_ideogram4.py"
         node.parent.mkdir()
         node.touch()
-        with patch.multiple(engine46, MODELS=self.models, CORE=core, PYTHON=node):
-            for spec in engine46.WEIGHTS.values():
-                path = self.models / spec["folder"] / spec["name"]
-                path.parent.mkdir(exist_ok=True)
-                path.write_bytes(b"unfinished")
-            self.assertFalse(engine46.available())
+        for runtime in ("comfy", "mlx"):
+            with self.subTest(runtime=runtime), patch.multiple(engine46, MODELS=self.models, CORE=core, PYTHON=node), \
+                    patch.object(engine46, "runtime", return_value=runtime), patch("mlx_runtime.verified", return_value=True):
+                for spec in engine46.WEIGHTS.values():
+                    path = self.models / spec["folder"] / spec["name"]
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(b"unfinished")
+                self.assertFalse(engine46.available())

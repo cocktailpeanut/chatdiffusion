@@ -45,12 +45,20 @@ def weight_ready(path, sha256=None):
         return False
 
 
+def wanted(key, profile):
+    """nvidia and bf16 install their own image model and Qwen. mlx reads the BF16 image model with the
+    MLX runtime's 8-bit Qwen (mlx_models.json), so it skips the BF16 Qwen."""
+    prefix = key.partition("_")[0]
+    if profile == "mlx":
+        return prefix != "nvidia" and key != "bf16_encoder"
+    return prefix not in ("nvidia", "bf16") or prefix == profile
+
+
 def verify(models, profile, *, prepare=False):
     """Quarantine only confirmed bad downloads. Leave other profiles and custom files alone."""
     missing = []
     for key, spec in WEIGHTS.items():
-        prefix = key.partition("_")[0]
-        if prefix in ("nvidia", "bf16") and prefix != profile:
+        if not wanted(key, profile):
             continue
         path = models / spec["folder"] / spec["name"]
         try:
@@ -70,7 +78,7 @@ def verify(models, profile, *, prepare=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=("nvidia", "bf16"))
+    parser.add_argument("profile", choices=("nvidia", "bf16", "mlx"))
     parser.add_argument("--prepare", action="store_true", help="Allow missing files before downloading.")
     args = parser.parse_args()
     core = Path(__file__).resolve().parent.parent / "edit-runtime" / "ComfyUI"

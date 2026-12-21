@@ -1,2 +1,6 @@
 mlx==0.32.5
-mflux @ git+https://github.com/felix-ab/mflux.git@9bd12ded5edc438676453c09a48f152ed20a82b1
+# mflux 0.25.0 plus one commit: Ideogram 4.6's transformer takes force_fused_attention, MLX's fused attention kernel.
+mflux @ git+https://github.com/cocktailpeanut/mflux.git@26d2f1ddfeedc4c8791ecd0de5fe544b72fca1d9
+mlx-vlm==0.8.5
+# Snapback is a verbatim copy of ComfyUI's (comfy_extras/nodes_ideogram4.py; test_mac_parity checks it), which uses kornia. ComfyUI's environment has 0.9.2.
+kornia==0.9.2

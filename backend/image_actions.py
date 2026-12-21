@@ -132,13 +132,21 @@ def expansion_latent(source, margins, grid, vae):
     """
     import numpy as np
     import torch
+
+    frame, mask = expansion_canvas(source, margins, grid)
+    pixels = torch.from_numpy(np.asarray(frame, dtype=np.float32)).div_(255)[None]
+    return {"samples": vae.encode(pixels), "noise_mask": torch.from_numpy(mask)[None]}
+
+
+def expansion_canvas(source, margins, grid):
+    """The edge-extended frame to encode and the [H, W] noise mask over it, both at the render grid."""
+    import numpy as np
     from PIL import ImageDraw, ImageFilter
 
     target = expanded_size(source.size, margins)
     l, t, r, b = (margins[k] for k in SIDES)
     frame = Image.fromarray(np.pad(np.asarray(source), ((t,b), (l,r), (0,0)), mode="edge"))
     frame = frame.resize(grid, Image.Resampling.LANCZOS)
-    pixels = torch.from_numpy(np.asarray(frame, dtype=np.float32)).div_(255)[None]
     # A small overlap lets the model draw across the seam. The original
     # pixels are restored losslessly after decoding.
     mask = Image.new("L", target, 255)
@@ -147,7 +155,7 @@ def expansion_latent(source, margins, grid, vae):
            l + source.width - 1 - (overlap if r else 0), t + source.height - 1 - (overlap if b else 0))
     ImageDraw.Draw(mask).rectangle(box, fill=0)
     mask = mask.filter(ImageFilter.GaussianBlur(7)).resize(grid, Image.Resampling.BILINEAR)
-    return {"samples": vae.encode(pixels), "noise_mask": torch.from_numpy(np.array(mask)).float().div_(255)[None]}
+    return frame, np.array(mask).astype(np.float32) / 255
 
 
 def expansion_prompt(margins, prompt):

@@ -85,27 +85,25 @@ class LibraryTests(LocalService):
         super().setUp()
         self.enterContext(patch.object(server.engine46, "available", return_value=True))
 
-    def test_renderer_is_opt_in_and_constrained_jobs_stay_on_standard(self):
-        with patch.object(server.engine46, "mlx_available", return_value=False):
-            self.http("/generate", dict(instruction="Train", renderer="mlx"), 400)
-            self.assertTrue(server.job_queue.empty())
+    def test_the_platform_sets_the_runtime_for_every_job(self):
         base = self.upload() + ".png"
-        for options, expected, steps in [
-            ({}, "comfy", 6),
-            (dict(renderer="mlx"), "mlx", 6),
-            (dict(renderer="mlx", lora="adapter"), "comfy", 12),
-            (dict(renderer="mlx", selection={}, selection_bounds=[]), "comfy", 12),
-            (dict(renderer="mlx", expansion={"left": 32}), "comfy", 12),
-        ]:
-            with self.subTest(options=options), patch.object(server.engine46, "generate", return_value={}) as generate:
-                job = dict(id="a" * 12, status="running", init_image=base, reference_images=[],
-                           instruction="Train", width=320, height=320, seed=1, action="edit",
-                           edit_size="original", edit_method="edit",
-                           lora=None, selection=None, meta={}, effort="fast", requested_freedom="low")
-                job.update(options)
-                result = server.render_job(job, Mock(), Mock(), Mock())
-                self.assertEqual((result["renderer"], result["steps"]), (expected, steps))
-                self.assertEqual(generate.call_args.kwargs["backend"], expected)
+        for runtime, other in (("comfy", "mlx"), ("mlx", "comfy")):
+            with patch.object(server.engine46, "runtime", return_value=runtime):
+                self.http("/generate", dict(instruction="Train", renderer=other), 400)
+                self.assertTrue(server.job_queue.empty())
+                # A job saved on the other runtime, such as a Mac job from before MLX, renders on this one.
+                for options, steps in [({}, 6), (dict(renderer=other), 6), (dict(lora="adapter"), 12),
+                                       (dict(selection={}, selection_bounds=[]), 12), (dict(expansion={"left": 32}), 12)]:
+                    with self.subTest(runtime=runtime, options=options), \
+                            patch.object(server.engine46, "generate", return_value={}) as generate:
+                        job = dict(id="a" * 12, status="running", init_image=base, reference_images=[],
+                                   instruction="Train", width=320, height=320, seed=1, action="edit",
+                                   edit_size="original", edit_method="edit",
+                                   lora=None, selection=None, meta={}, effort="fast", requested_freedom="low")
+                        job.update(options)
+                        result = server.render_job(job, Mock(), Mock(), Mock())
+                        self.assertEqual((result["renderer"], result["steps"]), (runtime, steps))
+                        self.assertEqual(generate.call_args.kwargs["backend"], runtime)
 
     def test_structured_jobs_require_permission_and_dispatch_once(self):
         with patch.object(server.engine46, "generate", side_effect=self.render_image) as render:

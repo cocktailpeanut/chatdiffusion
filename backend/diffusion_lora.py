@@ -4,14 +4,25 @@ import json
 import math
 
 
-def apply_adapter(model, path):
+def unet_aliases(keys):
+    """ComfyUI's model_lora_keys_unet for Ideogram 4.6, from the transformer's state-dict keys."""
+    aliases = {}
+    for key in keys:
+        if key.startswith("diffusion_model."):
+            if key.endswith(".weight"):
+                stem = key[len("diffusion_model."):-len(".weight")]
+                aliases["lora_unet_" + stem.replace(".", "_")] = key
+                aliases[key[:-len(".weight")]] = key
+            else:
+                aliases[key] = key
+    return aliases
+
+
+def adapter_patches(path, aliases):
+    """Read a linear LoRA as (down, up) pairs, with the scale in up, keyed by the ComfyUI layer each changes."""
     import torch
     from safetensors import safe_open
-    from comfy.lora import model_lora_keys_unet
-    from comfy.weight_adapter import BypassInjectionManager
-    from comfy.weight_adapter.lora import LoRAAdapter
 
-    aliases = model_lora_keys_unet(model.model, {})
     pairs = {}
     with safe_open(path, framework="pt", device="cpu") as weights:
         metadata = json.loads((weights.metadata() or {}).get("lora_adapter_metadata", "{}"))
@@ -67,7 +78,15 @@ def apply_adapter(model, path):
                 combined[i * rows:(i + 1) * rows, offset:offset + rank] = up
                 offset += rank
         patches[name] = torch.cat(downs), combined
+    return patches
 
+
+def apply_adapter(model, path):
+    from comfy.lora import model_lora_keys_unet
+    from comfy.weight_adapter import BypassInjectionManager
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    patches = adapter_patches(path, model_lora_keys_unet(model.model, {}))
     manager = BypassInjectionManager()
     for name, (down, up) in patches.items():
         try:

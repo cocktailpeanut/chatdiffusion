@@ -2,7 +2,7 @@
 // changes the effort used by a request that has already been submitted.
 const effortControls = (() => {
   const byId = id => document.getElementById(id);
-  const select = byId("effort"), renderer = byId("renderer");
+  const select = byId("effort");
   const dialog = byId("modelDialog"), status = byId("modelStatus");
   const action = byId("modelAction"), remove = byId("modelRemove"), progress = byId("modelProgress");
   const labels = {
@@ -96,11 +96,9 @@ const effortControls = (() => {
   return {
     configure(features) {
       select.hidden = byId("effortSettings").hidden = !features.efforts;
-      byId("rendererSetting").hidden = !features.mlx;
-      if (!features.mlx) renderer.value = "comfy";
     },
     settings() {
-      return select.hidden ? {} : {effort: current, renderer: renderer.value};
+      return select.hidden ? {} : {effort: current};
     }
   };
 })();
