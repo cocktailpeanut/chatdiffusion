@@ -61,11 +61,6 @@ def state_dict(folder):
 
 
 def load(folder=DIRECTORY):
-    import torch
     import comfy.sd
-    import comfy.model_management as mm
 
-    return comfy.sd.load_text_encoder_state_dicts(
-        state_dicts=[state_dict(folder)], clip_type=comfy.sd.CLIPType.IDEOGRAM4,
-        model_options={"load_device": mm.get_torch_device(), "initial_device": torch.device("cpu"),
-                       "offload_device": torch.device("cpu")})
+    return comfy.sd.load_text_encoder_state_dicts(state_dicts=[state_dict(folder)], clip_type=comfy.sd.CLIPType.IDEOGRAM4)

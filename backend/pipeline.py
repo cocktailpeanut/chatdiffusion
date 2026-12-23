@@ -9,7 +9,7 @@ A runtime gives `serve` a worker, with the job loop's hooks, and gives `render` 
 
     worker: forget_thinking() upscale(request, phase, progress) start() job() render(request, phase, progress)
             between_jobs() chatting() chat_model(phase) thinking() explain(exc)
-    steps:  budget picture(image) check_memory(width, height, references) rendering() load_encoder() writer()
+    steps:  picture(image) check_memory(width, height, references) rendering() load_encoder() writer()
             writing(writer, on_tokens) ideogram
             magic_prompt(writer, prompt, seed, width, height, images) encode_prompt(prompt, references)
             load_vae() encode_references(images, mask=None) expansion_canvas(scene, margins, size) release()
@@ -83,7 +83,7 @@ def render(request, steps, phase, progress):
         width, height = engine46.render_grid(width, height)
         references = engine46.reference_plan(primary, request.get("extra_references", ()), (width, height),
                                              compose=compose, expansion=expansion, upscale_factor=upscale_factor)
-        engine46.check_edit_tokens([size for _, size in references], steps.budget, (width, height))
+        engine46.check_edit_tokens([size for _, size in references])
         # Never introduce padding into an upscale. The output is resized back
         # to the exact requested dimensions after sampling on the grid.
         for i, (path, size) in enumerate(references, 1):

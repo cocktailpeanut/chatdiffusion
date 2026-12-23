@@ -46,7 +46,7 @@ def respond(encoder, req, phase, stream, *, writer=None):
     stream(req["message"])
     return {"turns": len(encoder)}
 
-def render(req, budget, state, phase, progress):
+def render(req, state, phase, progress):
     phase("render")
     progress(1, 2)
     if req.get("crash"):
@@ -192,7 +192,7 @@ class RecoveryTests(unittest.TestCase):
         Image.new("RGB", (768, 1024)).save(self.root / extra)
         self.job["reference_images"] = [extra] * 28
         with self.assertRaises(InferenceError) as caught:
-            engine46.check_edit_tokens([(1024, 1024)] + [(768, 1024)] * 28, None)
+            engine46.check_edit_tokens([(1024, 1024)] + [(768, 1024)] * 28)
         failure = describe_failure(self.job, caught.exception, self.root)
         self.assertEqual(failure["error_code"], "reference_limit")
         self.assertNotIn("retry", failure)
@@ -202,9 +202,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(retry, dict(width=512, height=512, changes={"edit_size": "small"}))
 
     def test_budget_and_memory_errors_are_distinct(self):
-        with self.assertRaises(InferenceError) as caught:
-            engine46.check_edit_tokens([(2368, 2976)], engine46.LOW_MEMORY_BUDGET)
-        self.assertEqual(failure_code(caught.exception), "memory_budget")
+        self.assertEqual(failure_code(InferenceError("memory_budget", "too large")), "memory_budget")
         self.assertEqual(failure_code(MemoryError()), "out_of_memory")
         self.assertEqual(failure_code(ValueError("out of memory")), "invalid_request")
         self.assertNotIn("retry", describe_failure(self.job, RuntimeError("out of memory"), self.root))

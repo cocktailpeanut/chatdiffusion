@@ -236,8 +236,6 @@ class MLXSteps:
     Models between steps and jobs, so release() has nothing to free. Nothing here keeps the chat model:
     when the image model's load drops it from Models, its memory must return to the system."""
 
-    budget = None
-
     def __init__(self, models):
         self.models = models
         self.ideogram = self.layers = None

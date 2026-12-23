@@ -19,9 +19,6 @@ VAE = WEIGHTS["vae"]["name"]
 PRESET = "V4_6_TURBO_12"
 EDIT_SIZES = ("source", "small", "standard", "original")
 MAX_REFERENCES = 50  # The installed Magic Prompt node has 50 ordered image inputs.
-LOW_MEMORY_BUDGET = 5 * 1024 ** 3
-# An 8 GiB GPU's budget. The Qwen model stays on the GPU in it, which ComfyUI's compiled token decoding needs.
-RESIDENT_TEXT_BUDGET = int(6.5 * 1024 ** 3)
 SMALL_AREA = 512 ** 2
 
 
@@ -72,25 +69,12 @@ def mlx_available():
     return runtime() == "mlx" and available()
 
 
-def gpu_budget(free, total):
-    gib = 1024 ** 3
-    # An 8 GiB GPU gets the budget that keeps the Qwen model resident for prompt writing.
-    # A larger GPU leaves 3 GiB free.
-    return min(12 * gib, max(RESIDENT_TEXT_BUDGET, total - 3 * gib), free - gib // 2)
-
-
-def check_edit_tokens(sizes, budget, output_size=None):
-    # Each input token covers 32x32 pixels. An output token covers 16x16.
+def check_edit_tokens(sizes):
+    # Each input token covers 32x32 pixels.
     reference_tokens = sum(w * h // 1024 for w, h in sizes)
     if reference_tokens > 20480:
         raise InferenceError("reference_limit", f"These references need {reference_tokens:,} image tokens. "
                              "Ideogram supports 20,480. Use fewer or smaller inputs.")
-    w, h = output_size or sizes[0]
-    # A 2394x3000 original (2368x2976 on the grid) exhausted the capped loader's 5 GiB
-    # profile in the first diffusion step. Catch that load before Magic Prompt.
-    if budget is not None and budget <= LOW_MEMORY_BUDGET and w * h // 256 + reference_tokens >= 34410:
-        raise InferenceError("memory_budget", "This canvas and its references reach a workload that ran out of "
-                             "memory on the 5 GiB GPU profile. Choose Standard or use smaller inputs.")
 
 
 def available():
@@ -173,67 +157,55 @@ def generate(*, prompt, width, height, seed, output_path, on_progress, on_phase,
 
 
 def configure():
+    """Start ComfyUI for this worker. GPU memory is ComfyUI's to manage: the worker sets none of its memory
+    options. It does not run ComfyUI's main.py, so the two steps there that start the dynamic VRAM manager
+    are repeated here as main.py has them. Compare them with main.py whenever install.js moves to another
+    ComfyUI version."""
     import torch
 
     sys.path.insert(0, str(CORE))
-    from comfy.cli_args import args
+    from comfy.cli_args import args, enables_dynamic_vram
 
-    budget = None
-    dynamic = False
-    if torch.cuda.is_available():
-        free, total = torch.cuda.mem_get_info()
-        gib = 1024 ** 3
-        budget = gpu_budget(free, total)
-        if budget <= 0:
-            raise InferenceError("out_of_memory", "Insufficient free GPU memory for Ideogram 4.6.")
-        torch.cuda.set_per_process_memory_fraction(budget / total)
-        args.reserve_vram = (free - budget) / gib + 1.375
-        args.lowvram = True
-        if torch.version.cuda and budget > LOW_MEMORY_BUDGET:
-            # NVIDIA runs on ComfyUI's dynamic VRAM manager with async offload, started the way ComfyUI's
-            # main.py starts them. Qwen's compiled token decoding needs both and writes text about four times
-            # faster. The manager keeps the worker within the same budget and gives weights back when the
-            # GPU runs short. At 5 GiB it evicted weights on every token, so that profile keeps the capped loader.
-            import comfy_aimdo.control
-
-            dynamic = (comfy_aimdo.control.init(simple_vram_headroom=total - budget, nvml_pressure=True)
-                       and comfy_aimdo.control.init_devices([torch.cuda.current_device()]))
-    elif not torch.backends.mps.is_available():
+    if not torch.cuda.is_available() and not torch.backends.mps.is_available():
         args.cpu = True
-    args.disable_async_offload = not dynamic
-    args.disable_smart_memory = True
     args.disable_all_custom_nodes = True
+
+    # main.py, before ComfyUI's modules load.
+    import comfy_aimdo.control
+
+    if enables_dynamic_vram():
+        headroom = None if args.reserve_vram is None else int(args.reserve_vram * 1024 ** 3)
+        comfy_aimdo.control.init(simple_vram_headroom=headroom, nvml_pressure=not args.disable_nvml_pressure)
 
     import folder_paths
     import nodes
-    if dynamic:
-        import comfy.memory_management
-        import comfy.model_patcher
+    import comfy.memory_management
+    import comfy.model_management as mm
+    import comfy.model_patcher
 
-        comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
-        comfy.memory_management.aimdo_enabled = True
+    # main.py, after they load: on a GPU the manager supports, models load through it.
+    supported = mm.is_nvidia() or (mm.is_amd() and mm.rocm_version >= (7, 14))
+    if args.enable_dynamic_vram or (enables_dynamic_vram() and supported):
+        if (args.enable_dynamic_vram or mm.torch_version_numeric >= (2, 8)) and comfy_aimdo.control.init_devices(
+                (d.index, int(args.vram_headroom * 1024 ** 3)) for d in mm.get_all_torch_devices()):
+            comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
+            comfy.memory_management.aimdo_enabled = True
     for kind in ("diffusion_models", "text_encoders", "vae", "loras"):
         folder_paths.add_model_folder_path(kind, str(MODELS / kind), is_default=True)
-    return budget
 
 
 def load_encoder():
-    import torch
-    import comfy.model_management as mm
     import comfy.sd
-    # Override the low-VRAM CPU default for autoregressive decoding.
-    return comfy.sd.load_clip(
-        ckpt_paths=[str(MODELS / "text_encoders" / weight_names()[1])],
-        clip_type=comfy.sd.CLIPType.IDEOGRAM4,
-        model_options={"load_device": mm.get_torch_device(), "initial_device": torch.device("cpu"),
-                       "offload_device": torch.device("cpu")})
+
+    return comfy.sd.load_clip(ckpt_paths=[str(MODELS / "text_encoders" / weight_names()[1])],
+                              clip_type=comfy.sd.CLIPType.IDEOGRAM4)
 
 
-def render(request, budget, state, phase, progress):
+def render(request, state, phase, progress):
     """One image job on ComfyUI: pipeline.render, which every runtime shares, with ComfyUI's steps."""
     import pipeline
 
-    return pipeline.render(request, ComfySteps(budget, state), phase, progress)
+    return pipeline.render(request, ComfySteps(state), phase, progress)
 
 
 class ComfySteps:
@@ -242,12 +214,12 @@ class ComfySteps:
     # creative_freedom.single_pass reads ComfyUI's Ideogram module itself.
     ideogram = None
 
-    def __init__(self, budget, state):
-        self.budget, self.state = budget, state
+    def __init__(self, state):
+        self.state = state
 
     def check_memory(self, width, height, references):
         """Nothing to check here: ComfyUI offloads models and falls back to tiled VAE passes when memory runs
-        short, and check_edit_tokens already refused what failed on the smallest GPU profile."""
+        short."""
 
     def picture(self, image):
         import numpy as np
@@ -381,7 +353,6 @@ class ComfyWorker:
 
     def __init__(self):
         self.state = {}
-        self.budget = None
         self.configured = False
 
     def forget_thinking(self):
@@ -394,14 +365,14 @@ class ComfyWorker:
 
     def start(self):
         if not self.configured:
-            self.budget = configure()
+            configure()
             self.configured = True
 
     def job(self):
         return nullcontext()
 
     def render(self, request, phase, progress):
-        return render(request, self.budget, self.state, phase, progress)
+        return render(request, self.state, phase, progress)
 
     def between_jobs(self):
         import gc

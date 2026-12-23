@@ -26,7 +26,6 @@ def used_names(variable):
 class Steps:
     """Records which steps the flow asks a runtime for, with the arguments that carry its decisions."""
 
-    budget = None
     ideogram = SimpleNamespace(magic_prompt_aspect_ratio=lambda w, h: f"{w}:{h}", MAGIC_PROMPT_T2I_CAPTION="",
                                extract_first_json_object=json.loads)
 
@@ -82,7 +81,7 @@ class SharedFlowTests(unittest.TestCase):
         steps, worker = used_names("steps"), used_names("worker")
         self.assertIn("encode_references", steps)
         self.assertIn("chat_model", worker)
-        for runtime in (engine46.ComfySteps(None, {}), mac_engine.MLXSteps(None)):
+        for runtime in (engine46.ComfySteps({}), mac_engine.MLXSteps(None)):
             self.assertEqual([name for name in sorted(steps) if not hasattr(runtime, name)], [], type(runtime).__name__)
         for runtime in (engine46.ComfyWorker(), mac_engine.MLXWorker()):
             self.assertEqual([name for name in sorted(worker) if not hasattr(runtime, name)], [], type(runtime).__name__)
