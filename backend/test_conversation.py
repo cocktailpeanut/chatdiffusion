@@ -12,9 +12,10 @@ import library
 class Model:
     """Answers the thread and each fixed question from its own queue and records what it was asked."""
 
-    def __init__(self, **answers):
+    def __init__(self, tokens=1, **answers):
         self.answers = {name: list(values) for name, values in answers.items()}
         self.calls = []
+        self.tokens = tokens  # How many tokens an action takes.
 
     def take(self, name, message, options):
         self.calls.append((name, message, options))
@@ -26,7 +27,15 @@ class Model:
         return self.take("alone" if system == chat.ALONE else "reply", message, options)
 
     def complete(self, prompt, images=(), **options):
-        return self.take("plan", prompt, dict(options, images=list(images)))
+        options["images"] = list(images)
+        if options["limit"] == 1:
+            # The first token: the start of an action, or the first word of a reply.
+            self.calls.append(("start", prompt, options))
+            if self.answers["plan"][0].startswith(chat.CALL):
+                return chat.CALL
+            return self.answers["plan"].pop(0).split()[0]
+        options["on_tokens"](list(range(min(self.tokens, options["limit"]))))
+        return self.take("plan", prompt, options).removeprefix(chat.CALL)
 
     def asked(self, name):
         return [message for kind, message, _ in self.calls if kind == name]
@@ -153,12 +162,12 @@ class FactsTests(Branch):
 
 
 class TurnTests(Branch):
-    def test_a_reply_in_words_asks_the_model_nothing_more(self):
+    def test_a_reply_in_words_is_known_from_its_first_token(self):
         cat = self.turn("Draw a cat", made="a cat")
         model = Model(plan=["It has green eyes."], reply=["Green."])
         result = self.respond("What colour are its eyes?", model)
         self.assertEqual(result, dict(action="chat", decision="words", reply="Green."))
-        self.assertEqual(len(model.asked("plan")), 1)
+        self.assertEqual([kind for kind, _, _ in model.calls], ["start", "reply"])
 
     def test_a_message_that_stands_alone_is_handed_over_as_typed(self):
         cat = self.turn("Draw a cat", made="a cat")
@@ -251,6 +260,16 @@ class TurnTests(Branch):
                        '<tool_call>\n{"name": "erase_image", "arguments": {"prompt": "x"}}\n</tool_call>'):
             result = self.respond("do it", Model(plan=[answer]))
             self.assertEqual((result["action"], result["decision"]), ("chat", "unavailable"))
+            self.assertIn("couldn't", result["reply"])
+
+    def test_a_request_that_does_not_fit_is_called_too_long(self):
+        prompt = "A manga page in seven panels. " * 400
+        fits = Model(tokens=chat.ACTION_TOKENS - 1, plan=[call("generate", prompt)], alone=["YES"])
+        self.assertEqual(self.respond(prompt, fits)["instruction"], prompt)
+        for mode, cut in (("auto", call("generate", prompt)[:900]), ("generate", prompt[:900])):
+            result = self.respond(prompt, Model(tokens=chat.ACTION_TOKENS, plan=[cut]), mode=mode)
+            self.assertEqual((result["action"], result["decision"]), ("chat", "unavailable"))
+            self.assertIn("too long", result["reply"])
 
 
 if __name__ == "__main__":

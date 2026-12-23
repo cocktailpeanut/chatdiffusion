@@ -271,6 +271,10 @@ THREAD = ("<|im_start|>system\n" + SYSTEM + "\n\n# Tools\n\nYou may call one or 
           "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n")
 PICTURE = "<|vision_start|><|image_pad|><|vision_end|>"
 ACTIONS = {"generate_image": "generate", "edit_image": "edit"}
+# The token the model starts an action with.
+CALL = "<tool_call>"
+# The longest action the model may write. It writes a long prompt out in full, so a prompt has to fit too.
+ACTION_TOKENS = 2048
 
 
 def current_picture(req):
@@ -332,17 +336,25 @@ def facts(req):
 def plan(ask, req, turns, message, attachments, action=None, target=None):
     """Ask the model what the message calls for. Returns None for a reply in words, or
     (action, picture ids, the request it wrote). A fact from the user starts the answer for it."""
-    opening = ""
+    text, shown = thread(req, turns, message, attachments)
+    images = read_images(req["directory"], shown)
+    opening = CALL
     if action:
-        opening = '<tool_call>\n{"name": "%s_image", "arguments": {' % action
+        opening += '\n{"name": "%s_image", "arguments": {' % action
         if action == "edit" and target:
             opening += '"image": "%s", ' % target[:-4]
-    text, shown = thread(req, turns, message, attachments)
-    raw = opening + ask.complete(text + opening, read_images(req["directory"], shown), limit=600)
-    if not raw.startswith("<tool_call>"):
+    elif ask.complete(text, images, limit=1) != CALL:
+        # The first token tells an action from words. The words themselves are write_reply's to write.
         return None
+    length = 0
+
+    def count(ids):
+        nonlocal length
+        length = len(ids)
+
+    raw = opening + ask.complete(text + opening, images, limit=ACTION_TOKENS, on_tokens=count)
     try:
-        call = json.loads(raw[len("<tool_call>"):].split("</tool_call>")[0])
+        call = json.loads(raw[len(CALL):].split("</tool_call>")[0])
         args = call["arguments"]
         kind = ACTIONS[call["name"]]
         ids = ([args["image"]] if kind == "edit" else []) + list(args.get("reference_images") or [])
@@ -350,6 +362,9 @@ def plan(ask, req, turns, message, attachments, action=None, target=None):
         if not isinstance(written, str) or not all(isinstance(i, str) for i in ids):
             raise TypeError
     except (ValueError, KeyError, TypeError) as exc:
+        if length >= ACTION_TOKENS:
+            raise Unavailable("The prompt for this picture got too long, so I had to stop before it was finished. "
+                              "Could you ask again with a shorter prompt?") from exc
         raise Unavailable("I couldn't work out what to do with that. Could you say it another way? "
                           f"(The reader answered: {raw[:120]})") from exc
     return kind, ids, written.strip()
