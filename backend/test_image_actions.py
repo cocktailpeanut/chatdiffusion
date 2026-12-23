@@ -64,16 +64,34 @@ class ImageActionsTests(unittest.TestCase):
             return handler.send_json.call_args.args
 
     def test_edit_preserves_dimensions_by_default(self):
-        for values in ({}, {"edit_size": "original"}):
+        for values, size in (({}, "auto"), ({"edit_size": "original"}, "original")):
             code, result = self.post("/edit", init_image=self.file.name, instruction="Change the sky", **values)
             self.assertEqual(code, 200)
             item = result["item"]
             self.assertEqual((item["width"], item["height"]), self.size)
-            self.assertEqual(item["edit_size"], "original")
+            self.assertEqual(item["edit_size"], size)
         _, chat = self.post("/chat", instruction="Edit the photo", reference_images=[self.file.name])
-        self.assertEqual(chat["item"]["edit_size"], "original")
+        self.assertEqual(chat["item"]["edit_size"], "auto")
         _, standard = self.post("/edit", init_image=self.file.name, instruction="Edit", edit_size="standard")
         self.assertEqual(standard["item"]["edit_size"], "standard")
+
+    def test_a_larger_picture_is_edited_at_the_largest_canvas_by_default(self):
+        # The page's editFit gives the same sizes (app/test/client-state.test.mjs).
+        for own, fitted in (((1344, 768), (1344, 768)), ((1536, 1536), (1536, 1536)), ((5376, 3072), (2032, 1161)),
+                            ((4032, 3024), (1774, 1330)), ((6000, 4000), (1881, 1254))):
+            self.assertEqual(engine46.canvas_size(*own, "auto"), fitted)
+        self.assertEqual(engine46.canvas_size(5376, 3072, "original"), (5376, 3072))
+        # Past Ideogram's own limit, a picture can still be edited at the default size.
+        with self.assertRaises(ValueError):
+            engine46.canvas_size(6000, 4000, "original")
+        with self.assertRaises(ValueError):
+            engine46.canvas_size(12000, 1500, "auto")
+        # A 4x upscale of a 16:9 picture, as the Upscale button makes it.
+        Image.new("RGB", (5376, 3072), "#ff7e41").save(self.file)
+        _, default = self.post("/edit", init_image=self.file.name, instruction="Change the sky")
+        self.assertEqual((default["item"]["width"], default["item"]["height"]), (2032, 1161))
+        _, full = self.post("/edit", init_image=self.file.name, instruction="Change the sky", edit_size="original")
+        self.assertEqual((full["item"]["width"], full["item"]["height"]), (5376, 3072))
 
     def test_scale_and_size_limits(self):
         for factor in (2, 4):

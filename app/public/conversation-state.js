@@ -32,6 +32,16 @@ function parseSeed(value, required = false) {
   return Number(text);
 }
 
+// By default a whole-image edit works at the picture's own size, up to the composer's largest canvas.
+// A larger picture is edited at that area in its own shape. Returns that size, or null when the
+// picture keeps its own. The server applies the same rule (canvas_size in backend/engine46.py).
+const EDIT_AREA = 1536 ** 2;
+function editFit(width, height) {
+  if (width * height <= EDIT_AREA) return null;
+  const scale = Math.sqrt(EDIT_AREA / (width * height));
+  return [Math.round(width * scale), Math.round(height * scale)];
+}
+
 // Only consume submitted fields that haven't changed while the POST was
 // outstanding. The same operation applies to active and background drafts.
 function remainingDraft(current, submitted) {
@@ -39,7 +49,7 @@ function remainingDraft(current, submitted) {
   const draft = {...current};
   if (draft.text === submitted.text) {
     draft.text = "";
-    if (draft.edit_size === submitted.edit_size) draft.edit_size = "original";
+    if (draft.edit_size === submitted.edit_size) draft.edit_size = "auto";
     if (draft.lora === submitted.lora) draft.lora = undefined;
     if (draft.seed === submitted.seed) draft.seed = undefined;
   }

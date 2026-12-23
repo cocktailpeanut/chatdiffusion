@@ -162,6 +162,30 @@ class SharedFlowTests(unittest.TestCase):
                 pictures = sum(call == "picture" for call in steps.calls)
                 self.assertEqual(steps.checked, (*steps.size, pictures))
 
+    def test_the_picture_being_edited_fills_its_canvas(self):
+        """An edit's canvas is the picture itself at another size. Padding it would put black bars in the result."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        photo, output = Path(root.name, "upscaled.png"), Path(root.name, "out.png")
+        Image.new("RGB", (2688, 1536), "white").save(photo)
+        for edit_size, canvas in (("auto", (2032, 1161)), ("standard", (1184, 672)), ("original", (2688, 1536))):
+            with self.subTest(edit_size):
+                self.assertEqual(engine46.canvas(photo, edit_size), canvas)
+                steps, seen = Steps(), []
+                steps._picture = lambda image: image
+                steps._snapback = lambda decoded, original: seen.append(original)
+                steps._encode_references = lambda images, mask=None: seen.append(images["image1"])
+                pipeline.render(dict(prompt="make it night", width=canvas[0], height=canvas[1], reference=str(photo),
+                                     seed=1, output=str(output)), steps, lambda key: None, lambda *args: None)
+                # The model reads the picture on the 32-pixel grid. Snapback compares the result with the
+                # picture at the canvas size, and the result is saved at that size.
+                self.assertEqual(steps.size, engine46.render_grid(*canvas))
+                self.assertEqual([image.size for image in seen], [steps.size, canvas])
+                for image in seen:
+                    self.assertEqual(image.getextrema(), ((255, 255),) * 3)
+                with Image.open(output) as result:
+                    self.assertEqual(result.size, canvas)
+
 
 if __name__ == "__main__":
     unittest.main()

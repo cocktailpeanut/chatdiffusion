@@ -17,9 +17,12 @@ USER_LORAS = PROJECT / "app" / "models" / "loras"
 MAGIC_PROMPT = WEIGHTS["magic_prompt"]["name"]
 VAE = WEIGHTS["vae"]["name"]
 PRESET = "V4_6_TURBO_12"
-EDIT_SIZES = ("source", "small", "standard", "original")
+EDIT_SIZES = ("auto", "source", "small", "standard", "original")
 MAX_REFERENCES = 50  # The installed Magic Prompt node has 50 ordered image inputs.
 SMALL_AREA = 512 ** 2
+# The composer's largest canvas, 1:1 at Large. By default a larger picture is edited at this area:
+# sampling time grows faster than the pixel count, and an upscaled picture or a phone photo has many times more.
+LARGE_AREA = 1536 ** 2
 
 
 def available_loras():
@@ -101,10 +104,15 @@ def canvas(reference, size="source"):
 
 
 def canvas_size(w, h, size):
-    if size == "original":
-        if min(w, h) < 256 or max(w, h) > 8192 or w * h > 4096**2 or max(w, h) > 6 * min(w, h):
+    if size in ("auto", "original"):
+        width, height = w, h
+        if size == "auto" and w * h > LARGE_AREA:
+            # The picture's own shape at the largest area. Rounded as the page's editFit rounds it.
+            scale = math.sqrt(LARGE_AREA / (w * h))
+            width, height = int(w * scale + 0.5), int(h * scale + 0.5)
+        if min(width, height) < 256 or max(width, height) > 8192 or width * height > 4096**2 or max(w, h) > 6 * min(w, h):
             raise ValueError(f"Original size {w} × {h} exceeds Ideogram's supported canvas. Choose Standard or Small.")
-        return w, h
+        return width, height
     area = SMALL_AREA if size == "small" else 768 * 1024
     scale = min(math.sqrt(area / (w * h)), 1536 / max(w, h))
     if size == "source":

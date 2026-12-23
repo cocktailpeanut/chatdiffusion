@@ -896,7 +896,8 @@
   <section class="edit-options">
     <label>Edit resolution
       <select name="edit_size" aria-label="Edit resolution">
-        <option value="original" selected>Original size</option>
+        <option value="auto" selected>Auto · ≤2.4 MP</option>
+        <option value="original">Original size</option>
         <option value="source">Fit source · ≤0.8 MP</option>
         <option value="small">Small · 0.25 MP</option>
         <option value="standard">Standard · 0.8 MP</option>
@@ -1163,10 +1164,13 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
   }
   seed.oninput = refreshSeed;
   const size = box.querySelector('[name="edit_size"]');
+  const auto = size.querySelector('[value="auto"]');
   const original = size.querySelector('[value="original"]');
+  // The size a larger picture is edited at by default, or null when the picture keeps its own.
+  let fitted = null;
   const lora = box.querySelector('[name="lora"]');
   function setEditOptions(options = {}) {
-    size.value = options?.edit_size || "original";
+    size.value = options?.edit_size || "auto";
     lora.value = options?.lora || "";
     seed.value = options?.seed ?? "";
     refreshSeed();
@@ -1181,7 +1185,7 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
     const textOnly = field === input && $("mode").value === "chat";
     advancedSettings.hidden = textOnly;
     lora.closest(".adapter").hidden = lora.options.length < 2;
-    const changed = [override, !textOnly && lora.value, !textOnly && seed.value, useSize && size.value !== "original",
+    const changed = [override, !textOnly && lora.value, !textOnly && seed.value, useSize && size.value !== "auto",
       field === input && activeLayout($("mode").value, getTarget(), attachments),
       field === input && !freedom.disabled && freedom.value !== "low"].filter(Boolean).length;
     const caption = settingsButton.querySelector(".tool-caption");
@@ -1190,8 +1194,10 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
     if (field === input && !$("layoutButton").disabled && layoutEditor.value) labels.push("Layout");
     if (lora.value && !textOnly) labels.push(lora.selectedOptions[0].text);
     if (seed.value && !textOnly) labels.push("Fixed seed");
-    if (useSize && (!hasCanvasOptions || size.value !== "original")) {
-      labels.push(size.value === "original" ? "Original size" : size.selectedOptions[0].text.split(" · ")[0]);
+    // A picture that will be edited smaller than it is says so, even beside the new-image sizes.
+    if (useSize && size.value === "auto" && fitted) labels.push("Edits at " + fitted.join("×"));
+    else if (useSize && (!hasCanvasOptions || size.value !== "auto")) {
+      labels.push(size.value === "auto" || size.value === "original" ? "Original size" : size.selectedOptions[0].text.split(" · ")[0]);
     }
     if (field === input && !freedom.disabled && freedom.value !== "low") labels.push(freedom.selectedOptions[0].text);
     caption.textContent = override ? labels[0] : labels.join(" · ");
@@ -1217,14 +1223,16 @@ function bindComposer(box, submit, isSubmitting, getTarget) {
     updateButton();
     preview.replaceChildren();
     preview.hidden = !attachments.length;
+    const {base, pending} = getTarget();
+    const dimensions = pending ? null : base ? galleryItems.get(base) || (field !== input && editTarget?.origin?.upload) : attachments[0];
+    const own = dimensions?.width && dimensions?.height ? [dimensions.width, dimensions.height] : null;
+    fitted = own && editFit(...own);
+    auto.textContent = own ? "Auto · " + (fitted || own).join("×") : "Auto · ≤2.4 MP";
+    original.textContent = own ? "Original · " + own.join("×") : "Original size";
     if (field === input) updateComposer();
     else refreshSettings();
-    const {base, pending} = getTarget();
     const {firstNumber, notice} = referencePlan({base, pending}, attachments.length, maxReferences);
     if (notice) preview.append(el("span", "attachment-note", notice));
-    const dimensions = pending ? null : base ? galleryItems.get(base) || (field !== input && editTarget?.origin?.upload) : attachments[0];
-    original.textContent = dimensions?.width && dimensions?.height
-      ? "Original · " + dimensions.width + "×" + dimensions.height : "Original size";
     function showPreview(tile, img, id, number, label) {
       const badge = el("span", "ref-number");
       if (field === input && id && !pending) {
@@ -1588,7 +1596,7 @@ function switchDraft(nextId, key = nextId) {
   if (key === draftKey) return;
   const current = captureDraft();
   if (galleryItems.get(draftKey)?.action === "branch" || current.text || current.attachments.length ||
-      current.layout || current.lora || current.seed || current.edit_size !== "original" || current.mode !== "auto" || current.freedom !== "low") {
+      current.layout || current.lora || current.seed || current.edit_size !== "auto" || current.mode !== "auto" || current.freedom !== "low") {
     drafts.set(draftKey, current);
   }
   draftKey = key;
@@ -1648,7 +1656,7 @@ function saveEdit() {
   if (!editTarget) return;
   const {key} = editTarget;
   const selection = selectionEditor.snapshot();
-  if (editor.field.value || editor.attachments.length || selection || editor.editOptions.lora || editor.editOptions.seed || editor.editOptions.edit_size !== "original") {
+  if (editor.field.value || editor.attachments.length || selection || editor.editOptions.lora || editor.editOptions.seed || editor.editOptions.edit_size !== "auto") {
     editDrafts.set(key, {text:editor.field.value, attachments:editor.attachments, selection,
       origin:editTarget.origin, ...editor.editOptions});
   } else editDrafts.delete(key);
@@ -1668,7 +1676,7 @@ function openImage(button, url, description, source, parent, startFull = false, 
     if (previous.origin?.attachments !== origin.attachments && (previous.origin || origin.attachments.length)) {
       draft.attachments = origin.initialDraft.attachments;
     }
-    const baseline = previous.origin?.initialDraft || {text:"", edit_size:"original"};
+    const baseline = previous.origin?.initialDraft || {text:"", edit_size:"auto"};
     for (const key of ["text", "edit_size", "lora", "seed"]) {
       if (baseline[key] !== origin.initialDraft[key]) draft[key] = origin.initialDraft[key];
     }

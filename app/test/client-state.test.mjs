@@ -320,6 +320,15 @@ test("seed entry is optional for generation and exact for an individual variatio
   }
 });
 
+test("an edit keeps the picture's size up to the composer's largest canvas", () => {
+  assert.equal(state.editFit(1344, 768), null);
+  assert.equal(state.editFit(1536, 1536), null);
+  // The server's canvas_size gives the same sizes (backend/test_image_actions.py).
+  assert.deepEqual([...state.editFit(5376, 3072)], [2032, 1161]);
+  assert.deepEqual([...state.editFit(4032, 3024)], [1774, 1330]);
+  assert.deepEqual([...state.editFit(6000, 4000)], [1881, 1254]);
+});
+
 test("successful sends consume only unchanged fields and quick actions preserve the draft", () => {
   const draft = {text:"request", attachments:[{id:"a"}], mode:"generate", layout:null,
     edit_size:"small", lora:"test.safetensors", seed:"0"};
@@ -328,7 +337,7 @@ test("successful sends consume only unchanged fields and quick actions preserve 
   assert.equal(consumed.mode, "auto");
   assert.equal(consumed.attachments.length, 0);
   assert.equal(consumed.text, "");
-  assert.equal(consumed.edit_size, "original");
+  assert.equal(consumed.edit_size, "auto");
   assert.equal(consumed.seed, undefined);
   assert.equal(state.remainingDraft({...draft, seed:"41"}, draft).seed, "41");
   const updated = {...draft, text:"next", attachments:[{id:"b"}], mode:"edit", layout:{}};

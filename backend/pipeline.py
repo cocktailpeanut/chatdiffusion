@@ -84,10 +84,10 @@ def render(request, steps, phase, progress):
         references = engine46.reference_plan(primary, request.get("extra_references", ()), (width, height),
                                              compose=compose, expansion=expansion, upscale_factor=upscale_factor)
         engine46.check_edit_tokens([size for _, size in references])
-        # Never introduce padding into an upscale. The output is resized back
-        # to the exact requested dimensions after sampling on the grid.
+        # The picture being changed is its own canvas at another size, so it fills the canvas. Padding it
+        # would put black bars in the result. Pictures that are only references keep their shape.
         for i, (path, size) in enumerate(references, 1):
-            stretch = i == 1 and (bool(upscale_factor) or (not compose and (selected or base_size != size)))
+            stretch = i == 1 and (bool(upscale_factor) or not compose)
             images[f"image{i}"] = load_reference(path, size, stretch=stretch)
 
     # Before any model loads: a runtime that cannot fall back to smaller passes refuses what will not fit.
@@ -127,7 +127,8 @@ def render(request, steps, phase, progress):
         if images:
             phase("finish_image")
         if images and not (selected or compose or expansion):
-            original = images["image1"] if base_size == (width, height) else load_reference(request["reference"], base_size)
+            original = (images["image1"] if base_size == (width, height) else
+                        load_reference(request["reference"], base_size, stretch=True))
             decoded = steps.snapback(decoded, original)
         result = steps.to_image(decoded)
         if selected:

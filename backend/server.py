@@ -774,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
         if type(seed) is not int or not 0 <= seed < 2**63:
             self.send_json(400, {"error": "Invalid seed."})
             return
-        size = body.get("edit_size", "original")
+        size = body.get("edit_size", "auto")
         if size not in engine46.EDIT_SIZES:
             self.send_json(400, {"error": "Unknown output size."})
             return
@@ -797,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError) as err:
                     self.send_json(400, {"error": str(err)})
                     return
-            elif editing and size == "original" and os.path.isfile(source_path):
+            elif editing and size in ("auto", "original") and os.path.isfile(source_path):
                 try:
                     width, height = engine46.canvas(source_path, size)
                 except (OSError, ValueError) as err:
