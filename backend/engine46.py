@@ -20,6 +20,8 @@ PRESET = "V4_6_TURBO_12"
 EDIT_SIZES = ("source", "small", "standard", "original")
 MAX_REFERENCES = 50  # The installed Magic Prompt node has 50 ordered image inputs.
 LOW_MEMORY_BUDGET = 5 * 1024 ** 3
+# An 8 GiB GPU's budget. The Qwen model stays on the GPU in it, which ComfyUI's compiled token decoding needs.
+RESIDENT_TEXT_BUDGET = int(6.5 * 1024 ** 3)
 SMALL_AREA = 512 ** 2
 
 
@@ -72,9 +74,9 @@ def mlx_available():
 
 def gpu_budget(free, total):
     gib = 1024 ** 3
-    # Keep the tested 5 GiB working set on an 8 GiB GPU. A larger GPU can
-    # keep the 6.4 GiB encoder resident for autoregressive prompt writing.
-    return min(12 * gib, max(LOW_MEMORY_BUDGET, total - 3 * gib), free - gib // 2)
+    # An 8 GiB GPU gets the budget that keeps the Qwen model resident for prompt writing.
+    # A larger GPU leaves 3 GiB free.
+    return min(12 * gib, max(RESIDENT_TEXT_BUDGET, total - 3 * gib), free - gib // 2)
 
 
 def check_edit_tokens(sizes, budget, output_size=None):
@@ -84,7 +86,7 @@ def check_edit_tokens(sizes, budget, output_size=None):
         raise InferenceError("reference_limit", f"These references need {reference_tokens:,} image tokens. "
                              "Ideogram supports 20,480. Use fewer or smaller inputs.")
     w, h = output_size or sizes[0]
-    # A 2394x3000 original (2368x2976 on the grid) exhausted the 5 GiB
+    # A 2394x3000 original (2368x2976 on the grid) exhausted the capped loader's 5 GiB
     # profile in the first diffusion step. Catch that load before Magic Prompt.
     if budget is not None and budget <= LOW_MEMORY_BUDGET and w * h // 256 + reference_tokens >= 34410:
         raise InferenceError("memory_budget", "This canvas and its references reach a workload that ran out of "
@@ -177,6 +179,7 @@ def configure():
     from comfy.cli_args import args
 
     budget = None
+    dynamic = False
     if torch.cuda.is_available():
         free, total = torch.cuda.mem_get_info()
         gib = 1024 ** 3
@@ -186,15 +189,29 @@ def configure():
         torch.cuda.set_per_process_memory_fraction(budget / total)
         args.reserve_vram = (free - budget) / gib + 1.375
         args.lowvram = True
+        if torch.version.cuda and budget > LOW_MEMORY_BUDGET:
+            # NVIDIA runs on ComfyUI's dynamic VRAM manager with async offload, started the way ComfyUI's
+            # main.py starts them. Qwen's compiled token decoding needs both and writes text about four times
+            # faster. The manager keeps the worker within the same budget and gives weights back when the
+            # GPU runs short. At 5 GiB it evicted weights on every token, so that profile keeps the capped loader.
+            import comfy_aimdo.control
+
+            dynamic = (comfy_aimdo.control.init(simple_vram_headroom=total - budget, nvml_pressure=True)
+                       and comfy_aimdo.control.init_devices([torch.cuda.current_device()]))
     elif not torch.backends.mps.is_available():
         args.cpu = True
-    args.disable_dynamic_vram = True
-    args.disable_async_offload = True
+    args.disable_async_offload = not dynamic
     args.disable_smart_memory = True
     args.disable_all_custom_nodes = True
 
     import folder_paths
     import nodes
+    if dynamic:
+        import comfy.memory_management
+        import comfy.model_patcher
+
+        comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
+        comfy.memory_management.aimdo_enabled = True
     for kind in ("diffusion_models", "text_encoders", "vae", "loras"):
         folder_paths.add_model_folder_path(kind, str(MODELS / kind), is_default=True)
     return budget
