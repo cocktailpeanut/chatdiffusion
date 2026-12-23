@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {execSync} from "node:child_process";
 import os from "node:os";
 import {readFileSync} from "node:fs";
 import {mock, test} from "node:test";
@@ -7,8 +8,8 @@ import install from "../../install.js";
 import start from "../../start.js";
 
 // Evaluates a step's {{...}} template the way Pinokio does, for one machine.
-function evaluate(template, {platform, arch, gpu = "apple", release = "25.0.0", files = []}) {
-  const scope = {platform, arch, gpu, os: {release: () => release}, exists: path => files.includes(path)};
+function evaluate(template, {platform, arch, gpu = "apple", release = "25.0.0", ram = 64, files = []}) {
+  const scope = {platform, arch, gpu, ram, os: {release: () => release}, exists: path => files.includes(path)};
   return template.replace(/{{(.*?)}}/g, (_, code) => Function(...Object.keys(scope), "return (" + code + ")")(...Object.values(scope)));
 }
 const runs = (step, machine) => step.when === undefined || evaluate(step.when, machine) === "true";
@@ -42,6 +43,29 @@ test("Apple Silicon with macOS 14 or newer installs MLX in place of the BF16 Qwe
     ...Object.keys(chat.files).map(name => "edit-runtime/mlx-models/" + chat.folder + "/" + name)]};
   assert.ok(!runs(mlxSteps[0], done) && !runs(mlxSteps[2], done));
   assert.ok(runs(mlxSteps[2], {...done, files: done.files.slice(0, -1)}));
+});
+
+test("Install stops on unsupported Macs and warns small ones before anything downloads", () => {
+  const [stop, noPictures, smallPictures] = install.run;
+  assert.ok(install.run[3].params.message.startsWith("git clone"));
+  const mac = {platform: "darwin", arch: "arm64", release: "23.0.0"};
+  const asked = machine => [stop, noPictures, smallPictures].map(step => runs(step, machine));
+  for (const [machine, expected] of [
+    [{...mac, arch: "x64", ram: 16}, [true, false, false]],
+    [{...mac, release: "22.6.0", ram: 16}, [true, false, false]],
+    [{...mac, ram: 16}, [false, true, false]],
+    [{...mac, ram: 18}, [false, true, false]],
+    [{...mac, ram: 24}, [false, false, true]],
+    [{...mac, ram: 32}, [false, false, false]],
+    [{...mac, ram: 0}, [false, false, false]],
+    [{platform: "win32", arch: "x64", gpu: "nvidia", ram: 16}, [false, false, false]],
+    [{platform: "linux", arch: "x64", ram: 16}, [false, false, false]],
+    // Update runs Install again. It does not ask once the image model is there.
+    [{...mac, ram: 16, files: ["edit-runtime/ComfyUI/models/diffusion_models/ideogram_4.6_bf16.safetensors"]}, [false, false, false]],
+  ]) assert.deepEqual(asked(machine), expected, JSON.stringify(machine));
+  // Pinokio fails a step when the terminal shows "error:". The command itself must not contain it.
+  assert.doesNotMatch(stop.params.message, /error:/i);
+  if (process.platform !== "win32") assert.match(execSync(stop.params.message, {encoding: "utf8"}), /^Error: ChatDiffusion needs .*\n$/);
 });
 
 test("the menu asks for Install until the runtime this machine uses is ready", async (t) => {
