@@ -5,7 +5,7 @@ const mlxModels = require("./backend/mlx_models.json")
 module.exports = {
   version: "7.0",
   title: "ChatDiffusion",
-  description: "ChatGPT-style image creation, running locally on open-weight models. Talk to an assistant that reasons about what you want, then makes and edits the pictures.",
+  description: "ChatGPT-style image creation, running locally on an open-weight model. Talk to an assistant that reasons about what you want, then makes and edits the pictures. (Powered by Ideogram 4.6 Dev)",
   icon: "icon.png",
   menu: async (kernel, info) => {
     const ready = key => {

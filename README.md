@@ -1,8 +1,8 @@
 # ChatDiffusion
 
-ChatDiffusion is ChatGPT-style image creation running locally on open-weight models. You talk to an assistant that reasons about what you want, then makes and edits the pictures. You can chat, brainstorm and discuss pictures in the same conversation. The name is a play on ChatGPT and Stable Diffusion.
+ChatDiffusion is ChatGPT-style image creation running locally on an open-weight model. You talk to an assistant that reasons about what you want, then makes and edits the pictures. You can chat, brainstorm and discuss pictures in the same conversation. The name is a play on ChatGPT and Stable Diffusion.
 
-Qwen3-VL reads images and writes replies. Ideogram 4.6 Dev renders them. The standard installation shares one encoder across both tasks.
+Powered by Ideogram 4.6 Dev. Its Qwen3-VL text encoder reads images and writes replies, and its diffusion model renders them. The standard installation shares one encoder across both tasks.
 
 ## Install and start
 
